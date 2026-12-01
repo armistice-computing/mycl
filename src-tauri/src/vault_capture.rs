@@ -36,6 +36,12 @@ pub(crate) struct Binding {
 pub(crate) enum SourceKind {
     Folder,
     Zip,
+    Trello,
+    OneNoteFolder,
+    OneNoteSection,
+}
+impl SourceKind {
+    pub(crate) fn directory(self) -> bool { matches!(self, Self::Folder | Self::OneNoteFolder) }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,6 +108,8 @@ pub(crate) struct Receipt {
     pub error: Option<String>,
     #[serde(default)]
     pub committed_job: Option<CommittedJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +120,8 @@ pub(crate) struct CommittedJob {
 }
 
 pub(crate) struct Ticket {
+    capture_root: PathBuf,
+    conversion: Option<serde_json::Value>,
     excluded_profile: Option<(u64, u64)>,
     scan_id: String,
     source: File,
@@ -147,6 +157,27 @@ impl Ticket {
             }
             SourceKind::Zip => {
                 vault_staging::stage_zip(&mut self.source, Limits::default(), cancelled)
+            }
+            kind => {
+                if cancelled() { return Err("capture cancelled or expired".into()); }
+                // A crash can leave converted files; only boot recovery, under the
+                // capture-store lock, may sweep this reserved scratch namespace.
+                let root = tempfile::Builder::new().prefix(".converter-stage-")
+                    .tempdir_in(&self.capture_root).map_err(|_| "cannot create private conversion staging")?;
+                let output = root.path().join("vault");
+                let format = match kind {
+                    SourceKind::Trello => "trello",
+                    SourceKind::OneNoteFolder => "onenote-folder",
+                    SourceKind::OneNoteSection => "onenote-section",
+                    _ => unreachable!(),
+                };
+                let source = self.source.try_clone().map_err(|_| "cannot read selected source")?;
+                let report = crate::vault_convert::convert(format, source, &output, self.excluded_profile, &cancelled)?;
+                if cancelled() { return Err("capture cancelled or expired".into()); }
+                let folder = File::open(&output).map_err(|_| "cannot read converted vault")?;
+                let snapshot = vault_staging::stage_folder_excluding(&folder, Limits::default(), cancelled, self.excluded_profile)?;
+                self.conversion = Some(report);
+                Ok(snapshot)
             }
         }
     }
@@ -337,8 +368,8 @@ impl CaptureStore {
         }
         let meta = file.metadata().map_err(|e| e.to_string())?;
         if !match kind {
-            SourceKind::Folder => meta.is_dir(),
-            SourceKind::Zip => meta.is_file(),
+            k if k.directory() => meta.is_dir(),
+            _ => meta.is_file(),
         } {
             return Err("selected source kind mismatch".into());
         }
@@ -392,6 +423,7 @@ impl CaptureStore {
             fingerprint: None,
             error: None,
             committed_job: None,
+            conversion: None,
         };
         let _guard = crate::cell_durability::write_guard();
         write_json(&self.path(id, "grant")?, &g)?;
@@ -403,6 +435,8 @@ impl CaptureStore {
         let lease = Arc::new(());
         self.leases.insert(scan_id.clone(), Arc::downgrade(&lease));
         Ok(Ticket {
+            capture_root: self.root.clone(),
+            conversion: None,
             excluded_profile,
             scan_id,
             source,
@@ -527,6 +561,7 @@ impl CaptureStore {
             }
             r.fingerprint = Some(fingerprint(&r.entries)?);
             r.finished = Some(now());
+            r.conversion = ticket.conversion.clone();
             r.state = State::Ready;
             write_json(&self.path(&r.scan_id, "scan")?, &r)?;
             Ok(())
@@ -545,6 +580,7 @@ impl CaptureStore {
             r.error = Some(error.chars().take(512).collect());
             r.finished = Some(now());
             r.entries.clear();
+            r.conversion = None;
             r.fingerprint = None;
             // Terminal receipt first: a crash during cleanup cannot resurrect it.
             let recorded = write_json(&self.path(&r.scan_id, "scan")?, &r);
@@ -638,6 +674,7 @@ impl CaptureStore {
                     r.state = State::Revoked;
                     r.finished = Some(now);
                     r.entries.clear();
+                    r.conversion = None;
                     r.fingerprint = None;
                     write_json(&self.path(&scan, "scan")?, &r)?;
                 }
@@ -666,6 +703,7 @@ impl CaptureStore {
         r.state = State::Cancelled;
         r.finished = Some(now);
         r.entries.clear();
+        r.conversion = None;
         r.fingerprint = None;
         write_json(&self.path(id, "scan")?, &r)?;
         self.purge(id)?;
@@ -795,6 +833,10 @@ impl CaptureStore {
             let item = item.map_err(|e| e.to_string())?;
             let name = item.file_name();
             let name = name.to_string_lossy();
+            if name.starts_with(".converter-stage-") && item.file_type().map_err(|e| e.to_string())?.is_dir() {
+                fs::remove_dir_all(item.path()).map_err(|_| "could not clean up interrupted conversion")?;
+                continue;
+            }
             if let Some((head, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".tmp-")) {
                 let id = head
                     .strip_suffix(".scan")
@@ -839,6 +881,7 @@ impl CaptureStore {
                     r.error = Some("capture grant unavailable".into());
                     r.finished = Some(now);
                     r.entries.clear();
+                    r.conversion = None;
                     r.fingerprint = None;
                     let marked = write_json(&self.path(&id, "scan")?, &r);
                     let purged = self.purge(&id);
@@ -883,6 +926,7 @@ impl CaptureStore {
                     r.finished = Some(now);
                     r.error = Some("capture invalidated during reconciliation".into());
                     r.entries.clear();
+                    r.conversion = None;
                     r.fingerprint = None;
                     if let Err(e) = write_json(&self.path(&id, "scan")?, &r) {
                         self.warn(e);

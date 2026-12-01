@@ -428,6 +428,7 @@ pub(super) fn copy_duplicate_graph_files(
             &staged_graph_dir.join(dirname),
         )?;
     }
+    copy_duplicate_geist_stores(source_graph_dir, staged_graph_dir, source_graph_id, new_graph_id)?;
     ensure_graph_index_dirs(staged_graph_dir)?;
     rewrite_duplicate_graph_manifests(
         staged_graph_dir,
@@ -435,6 +436,93 @@ pub(super) fn copy_duplicate_graph_files(
         source_graph_id,
         new_graph_id,
     )
+}
+
+/// A duplicate is a full duplicate (Eschaton, 2026-11-27): memories, the
+/// Song, ratings, the Diary, the dream settings and exclusions, and what
+/// artifact wires said go with it. One thing does not: the consent to
+/// nightly dreaming, which is switched off in the copy. Until then a duplicate had documents and files only. The
+/// folders are the ones an export writes (`graph_archive_export`), so a
+/// store added there is in duplicates too.
+///
+/// One marker is not copied: the read-only page whose id carries the source
+/// graph's id (its Dream Journal). The new graph makes its own; the copied
+/// page stays as an ordinary document.
+fn copy_duplicate_geist_stores(
+    source_graph_dir: &Path,
+    staged_graph_dir: &Path,
+    source_graph_id: &str,
+    new_graph_id: &str,
+) -> Result<(), String> {
+    use crate::graph_archive_export::{DREAM_CHOICE_FILES, GEIST_ROOTS};
+    // No Geist or ratings lock is taken here, on purpose. A duplicate runs
+    // inside the durability guard, and a Geist writer takes that guard while
+    // it holds the Geist lock: taking the Geist lock here would close a ring
+    // (review, 2026-11-27; the guard is a no-op under test, so no test can
+    // show it). Each store file is written whole by its writer, so each copy
+    // is a whole file; two files of one store (the memory queue and an
+    // archive) can be from either side of a write that lands during the
+    // copy, as the documents copied before them already can.
+    let mut copied: Vec<PathBuf> = Vec::new();
+    for root in GEIST_ROOTS.iter().copied().chain([crate::artifact_regions::REGIONS_DIR]) {
+        let source = source_graph_dir.join(root);
+        let target = staged_graph_dir.join(root);
+        if target.exists() {
+            remove_dir_all(&target).map_err(|error| format!("remove duplicate target: {error}"))?;
+        }
+        if source.is_dir() {
+            copy_directory_contents(&source, &target)?;
+            copied.push(target);
+        }
+    }
+    for relative in DREAM_CHOICE_FILES {
+        let source = source_graph_dir.join(relative);
+        if source.is_file() {
+            let target = staged_graph_dir.join(relative);
+            if let Some(parent) = target.parent() {
+                create_dir_all(parent)?;
+            }
+            copy_file_atomic(&source, &target)
+                .map_err(|error| format!("copy duplicate file {relative}: {error}"))?;
+            copied.push(target);
+        }
+    }
+    let bound_marker = staged_graph_dir
+        .join("narrative/derived-views")
+        .join(format!("{source_graph_id}-dream-journal.json"));
+    if bound_marker.is_file() {
+        fs::remove_file(&bound_marker).map_err(|error| format!("remove duplicate marker: {error}"))?;
+    }
+    for path in copied {
+        rewrite_duplicate_json_tree(&path, source_graph_id, new_graph_id)?;
+    }
+    // Consent to nightly dreaming was given for the source graph.
+    crate::dreaming::graph_settings::withhold_nightly_consent(staged_graph_dir)?;
+    Ok(())
+}
+
+/// Point every graph id in the JSON files under `path` at the new graph.
+fn rewrite_duplicate_json_tree(path: &Path, source_graph_id: &str, new_graph_id: &str) -> Result<(), String> {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).map_err(|error| format!("read duplicate {}: {error}", display_path(path)))? {
+            let entry = entry.map_err(|error| format!("read duplicate entry: {error}"))?;
+            rewrite_duplicate_json_tree(&entry.path(), source_graph_id, new_graph_id)?;
+        }
+        return Ok(());
+    }
+    if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+        return Ok(());
+    }
+    // A file that is not JSON after all is left as it was copied.
+    let Ok(mut value) = read_json::<serde_json::Value>(path) else {
+        return Ok(());
+    };
+    let before = value.clone();
+    rewrite_duplicate_json_references(&mut value, source_graph_id, new_graph_id);
+    if value != before {
+        write_json(path, &value)?;
+    }
+    Ok(())
 }
 
 fn replace_duplicate_documents_from_source(

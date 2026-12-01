@@ -69,6 +69,12 @@ pub(crate) struct LocalDiaryEntry {
     /// when the Cantor did not say; never self-reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
+    /// Set when a find and replace changed the entry's text. The author and
+    /// the date of writing stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited_by: Option<crate::document_chronicle::ChronicleActor>,
 }
 
 fn default_next_number() -> u64 {
@@ -250,6 +256,12 @@ pub(crate) fn diary_entry_json(entry: &LocalDiaryEntry) -> serde_json::Value {
     if let Some(model) = &entry.model {
         value["model"] = serde_json::json!(model);
     }
+    if let Some(edited_at) = &entry.edited_at {
+        value["editedAt"] = serde_json::json!(edited_at);
+    }
+    if let Some(edited_by) = &entry.edited_by {
+        value["editedBy"] = serde_json::json!(edited_by);
+    }
     value
 }
 
@@ -425,6 +437,8 @@ mod tests {
                 anchors: Vec::new(),
                 clock: None,
                 model: None,
+                edited_at: None,
+                edited_by: None,
             });
         }
         store.next_number = 1; // stale on purpose: the read backfills it
@@ -526,6 +540,8 @@ mod tests {
             anchors: Vec::new(),
             clock: None,
             model: None,
+            edited_at: None,
+            edited_by: None,
         }
     }
 

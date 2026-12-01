@@ -1,12 +1,16 @@
+mod idle_policy;
+mod socket_pins;
 use crate::storage::display_path;
 use oxigraph::store::Store;
+pub(crate) use socket_pins::SocketPin;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard},
 };
 
-static GRAPH_STORES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Store>>>> = OnceLock::new();
+type Entries = BTreeMap<PathBuf, (Arc<Store>, std::time::Instant)>;
+static GRAPH_STORES: OnceLock<Mutex<Entries>> = OnceLock::new();
 
 /// Process-wide lifecycle barrier for every Oxigraph store path.
 ///
@@ -43,11 +47,12 @@ pub(super) fn open_graph_store(graph_dir: &Path) -> Result<Arc<Store>, String> {
     // durable flush could have taken. Keep this hot path independent of the
     // lifecycle gate so normal RDF requests do not wait behind an EFS walk.
     if let Some(stores) = GRAPH_STORES.get() {
-        let stores = stores
+        let mut stores = stores
             .lock()
             .map_err(|_| "Oxigraph store cache lock poisoned".to_string())?;
         if store_path.is_dir() {
-            if let Some(store) = stores.get(&store_path) {
+            if let Some((store, touched)) = stores.get_mut(&store_path) {
+                *touched = std::time::Instant::now();
                 return Ok(Arc::clone(store));
             }
         }
@@ -62,7 +67,8 @@ pub(super) fn open_graph_store(graph_dir: &Path) -> Result<Arc<Store>, String> {
         .map_err(|_| "Oxigraph store cache lock poisoned".to_string())?;
 
     if store_path.is_dir() {
-        if let Some(store) = stores.get(&store_path) {
+        if let Some((store, touched)) = stores.get_mut(&store_path) {
+            *touched = std::time::Instant::now();
             return Ok(Arc::clone(store));
         }
     } else {
@@ -79,8 +85,115 @@ pub(super) fn open_graph_store(graph_dir: &Path) -> Result<Arc<Store>, String> {
         Arc::new(Store::open(&store_path).map_err(|error| {
             format!("open Oxigraph store {}: {error}", display_path(&store_path))
         })?);
-    stores.insert(store_path, Arc::clone(&store));
+    stores.insert(store_path, (Arc::clone(&store), std::time::Instant::now()));
+    let count = stores.len();
+    drop(stores);
+    drop(_lifecycle_guard);
+    notify_store_open(count);
     Ok(store)
+}
+
+// One maintenance thread per process, created on the first physical open.
+// A bounded channel coalesces bursts. A fixed deadline prevents frequent
+// opens from postponing the idle sweep indefinitely.
+fn notify_store_open(count: usize) {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+    use std::time::{Duration, Instant};
+    type Worker = Option<(idle_policy::Policy, SyncSender<()>)>;
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    let Some((policy, signal)) = WORKER.get_or_init(|| {
+        let policy = idle_policy::Policy::configured();
+        if policy.max_open.is_none() && policy.idle_for.is_none() {
+            return None;
+        }
+        let (send, recv) = sync_channel(1);
+        let tick = policy
+            .idle_for
+            .unwrap_or(Duration::from_secs(60))
+            .min(Duration::from_secs(60));
+        match std::thread::Builder::new()
+            .name("rdf-store-trim".into())
+            .spawn(move || {
+                let mut deadline = Instant::now() + tick;
+                loop {
+                    match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    if let Err(error) = trim_idle_graph_stores(policy.max_open, policy.idle_for) {
+                        log::warn!("RDF store trim skipped: {error}");
+                    }
+                    if Instant::now() >= deadline {
+                        deadline = Instant::now() + tick;
+                    }
+                }
+            }) {
+            Ok(_) => Some((policy, send)),
+            Err(error) => {
+                log::warn!("RDF store trim unavailable: {error}");
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    if policy.max_open.is_some_and(|limit| count > limit) {
+        let _ = signal.try_send(());
+    }
+}
+
+// Lock order: lifecycle, registry, pins. Drop the store before unlocking, so a
+// concurrent cache miss cannot race RocksDB releasing the directory lock.
+pub(crate) fn trim_idle_graph_stores(
+    max_open: Option<usize>,
+    idle_for: Option<std::time::Duration>,
+) -> Result<usize, String> {
+    let _gate = rdf_store_lifecycle_read_guard()?;
+    let Some(registry) = GRAPH_STORES.get() else {
+        return Ok(0);
+    };
+    let mut stores = registry
+        .lock()
+        .map_err(|_| "Oxigraph store cache lock poisoned")?;
+    let pins = socket_pins::pins()
+        .lock()
+        .map_err(|_| "store pin lock poisoned")?;
+    let now = std::time::Instant::now();
+    let victims = (idle_policy::Policy { max_open, idle_for }).victims(
+        now,
+        stores.iter().map(|(key, (store, touched))| {
+            (
+                key.clone(),
+                *touched,
+                !pins.protected(key, now) && Arc::strong_count(store) == 1,
+            )
+        }),
+    );
+    let mut count = 0;
+    for key in victims {
+        if close_if_unowned(&mut stores, &key) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn close_if_unowned(stores: &mut Entries, key: &Path) -> bool {
+    let Some((path, (store, touched))) = stores.remove_entry(key) else {
+        return false;
+    };
+    // Checkpoint Weak identities are not readers. try_unwrap arbitrates
+    // atomically with an upgrade racing the earlier eligibility scan.
+    match Arc::try_unwrap(store) {
+        Ok(store) => {
+            drop(store);
+            true
+        }
+        Err(store) => {
+            stores.insert(path, (store, touched));
+            false
+        }
+    }
 }
 
 /// Drop the process cache's ownership of one graph store at its lifecycle
@@ -109,7 +222,7 @@ pub(crate) fn open_graph_stores() -> Vec<(PathBuf, Arc<Store>)> {
     match stores.lock() {
         Ok(stores) => stores
             .iter()
-            .map(|(path, store)| (path.clone(), Arc::clone(store)))
+            .map(|(path, (store, _))| (path.clone(), Arc::clone(store)))
             .collect(),
         Err(_) => Vec::new(),
     }
@@ -120,6 +233,42 @@ mod tests {
     use super::*;
     use oxigraph::model::{GraphNameRef, NamedNodeRef, QuadRef};
     use uuid::Uuid;
+
+    #[test]
+    fn weak_checkpoint_identity_does_not_pin_but_upgraded_reader_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path();
+        let store = Arc::new(Store::open(key).unwrap());
+        let identity = Arc::downgrade(&store);
+        let touched = std::time::Instant::now();
+        let mut entries = Entries::from([(key.to_owned(), (store, touched))]);
+        let reader = identity.upgrade().unwrap();
+        assert!(!close_if_unowned(&mut entries, key));
+        assert!(Arc::ptr_eq(&entries[key].0, &reader));
+        assert_eq!(entries[key].1, touched);
+        drop(reader);
+        assert!(close_if_unowned(&mut entries, key));
+        assert!(identity.upgrade().is_none());
+        assert!(Store::open(key).is_ok());
+    }
+
+    #[test]
+    fn final_socket_disconnect_starts_store_idle_clock() {
+        let graph = tempfile::tempdir().unwrap();
+        let key = graph.path().join("store.oxigraph");
+        let store = open_graph_store(graph.path()).unwrap();
+        let first = SocketPin::for_graph(graph.path()).unwrap();
+        let last = SocketPin::for_graph(graph.path()).unwrap();
+        let registry = GRAPH_STORES.get().unwrap();
+        let before = registry.lock().unwrap()[&key].1;
+        drop(first);
+        assert_eq!(registry.lock().unwrap()[&key].1, before);
+        let closing = std::time::Instant::now();
+        drop(last);
+        assert!(registry.lock().unwrap()[&key].1 >= closing);
+        drop(store);
+        evict_graph_store(graph.path()).unwrap();
+    }
 
     fn insert_named_quad(store: &Store, subject: &str, object: &str) {
         store
@@ -225,6 +374,9 @@ mod dead_store_tests {
         assert!(weak.upgrade().is_some(), "the cache holds the open store");
         std::fs::remove_dir_all(&gone).unwrap();
         let _kept = open_graph_store(&kept).expect("open the second store");
-        assert!(weak.upgrade().is_none(), "the dead store's files are still held open");
+        assert!(
+            weak.upgrade().is_none(),
+            "the dead store's files are still held open"
+        );
     }
 }

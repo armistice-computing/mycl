@@ -41,6 +41,7 @@ use crate::{
         mcp_local_archive_memories, mcp_local_remember, mcp_local_remember_batch,
     },
     geist_song_service::{mcp_local_music, mcp_local_sing},
+    find_replace_service::{mcp_local_find_replace, mcp_local_refresh_wires},
     graph_catalog_projection::mcp_local_list_graphs,
     local_jobs::LocalJobRegistry,
     mcp_block_mutation_service::{
@@ -560,6 +561,24 @@ fn tramp_update_blocks<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandl
     })
 }
 
+fn tramp_find_replace<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
+    let app = ctx.app.clone();
+    Box::pin(async move {
+        mcp_local_find_replace(app, args)
+            .await
+            .map_err(AppError::internal)
+    })
+}
+
+fn tramp_refresh_wires<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
+    let app = ctx.app.clone();
+    Box::pin(async move {
+        mcp_local_refresh_wires(app, args)
+            .await
+            .map_err(AppError::internal)
+    })
+}
+
 fn tramp_edit_block_text<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
     let app = ctx.app.clone();
     Box::pin(async move {
@@ -938,6 +957,14 @@ const REGISTRY: &[McpToolEntry] = &[
     McpToolEntry {
         name: "edit_block_text",
         handler: tramp_edit_block_text,
+    },
+    McpToolEntry {
+        name: "find_replace",
+        handler: tramp_find_replace,
+    },
+    McpToolEntry {
+        name: "refresh_wires",
+        handler: tramp_refresh_wires,
     },
     McpToolEntry {
         name: "delete_blocks",

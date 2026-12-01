@@ -1,7 +1,7 @@
 [package]
 name = "garden"
-version = "0.1.0"
-description = "Mycl — local-first native knowledge-graph desktop"
+version = "0.2.0"
+description = "Mycl: a local knowledge graph that people and agents write in together"
 authors = ["Veronica Chambers"]
 repository = "https://github.com/armistice-computing/mycl"
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
@@ -52,7 +52,7 @@ required-features = ["headless"]
 diagnostics-test = ["desktop", "tauri/test"]
 default = ["desktop"]
 # Desktop app: real Tauri runtime (wry webview) + desktop-only plugins.
-desktop = ["dep:tauri", "dep:tauri-build", "tauri/wry", "tauri/common-controls-v6", "dep:tauri-plugin-log", "dep:tauri-plugin-opener", "dep:tauri-plugin-dialog"]
+desktop = ["dep:tauri", "dep:tauri-build", "tauri/wry", "tauri/common-controls-v6", "dep:tauri-plugin-log", "dep:tauri-plugin-opener", "dep:tauri-plugin-dialog", "dep:tauri-plugin-global-shortcut"]
 # Safari's Web Inspector, attachable to the running app. Not part of `desktop`:
 # released builds ship without an inspector (2026-11-20). The packaged app is a
 # WKWebView, which can differ from every browser and dev server, so when a
@@ -77,6 +77,8 @@ headless = [
 tauri-build = { version = "2.5.6", features = [], optional = true }
 
 [dependencies]
+trello-import = { path = "../tools/trello-import" }
+onenote-import = { path = "../tools/onenote-import" }
 # `preserve_order` makes serde_json::Map iterate in insertion order (IndexMap),
 # required for the emporium ingest doc builders to reproduce Python
 # `json.dumps` (which preserves dict order) byte-for-byte — see
@@ -141,6 +143,7 @@ tauri-plugin-opener = { version = "2", optional = true }
 # Native message dialogs, called from Rust only: the page has no permission
 # for this plugin (see capabilities/default.json).
 tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-global-shortcut = { version = "=2.3.1", optional = true }
 env_logger = { version = "0.11", optional = true }
 ulid = { version = "1.2", optional = true }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"], optional = true }

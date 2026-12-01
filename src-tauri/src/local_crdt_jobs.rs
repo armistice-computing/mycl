@@ -165,6 +165,7 @@ async fn flush_after_crdt_job(
         | "workspace.deleteArtifact"
         | "workspace.createWire"
         | "workspace.refreshWire"
+        | "workspace.refreshWires"
         | "workspace.deleteWire" => flush_graph_projection(app, graph_id).await,
         _ => Ok(()),
     }

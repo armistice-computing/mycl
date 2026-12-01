@@ -68,6 +68,7 @@ const CRDT_OPERATION_SCOPE_RULES: &[CrdtOperationScopeRule] = &[
     ),
     crdt_rule("workspace.createWire", &["wires.write"]),
     crdt_rule("workspace.refreshWire", &["wires.write"]),
+    crdt_rule("workspace.refreshWires", &["wires.write"]),
     crdt_rule("workspace.deleteWire", &["wires.delete"]),
     crdt_rule("document.write", &["documents.write.crdt"]),
     crdt_rule("document.editComment", &["documents.write.crdt"]),
@@ -75,6 +76,7 @@ const CRDT_OPERATION_SCOPE_RULES: &[CrdtOperationScopeRule] = &[
     crdt_rule("block.insert", &["documents.write.crdt"]),
     crdt_rule("block.update", &["documents.write.crdt"]),
     crdt_rule("block.editText", &["documents.write.crdt"]),
+    crdt_rule("block.replaceText", &["documents.write.crdt"]),
     crdt_rule("block.delete", &["documents.delete.crdt"]),
     crdt_rule(
         "document.batchPrepare",

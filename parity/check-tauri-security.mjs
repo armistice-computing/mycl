@@ -61,6 +61,9 @@ const unexpectedCorePermissions = permissions.filter((permission) => (
   permission.startsWith('core:')
   && permission !== 'core:event:allow-listen'
   && permission !== 'core:event:allow-unlisten'
+  // Export → Print, and the version line in Settings → Help.
+  && permission !== 'core:webview:allow-print'
+  && permission !== 'core:app:allow-version'
 ))
 if (unexpectedCorePermissions.length > 0) {
   errors.push(`default capability grants unexpected core permissions: ${unexpectedCorePermissions.join(', ')}`)

@@ -117,7 +117,7 @@ pub(super) fn recognized(
     else {
         return Ok(false);
     };
-    if manifest.bytes > MAX_FRONT_MATTER as u64 {
+    if manifest.bytes > MAX_MANIFEST {
         return Err("graph.json exceeds bounded export recognition size".into());
     }
     let bytes = read_verified(manifest, read)?;
@@ -136,11 +136,114 @@ pub(super) fn recognized(
     Ok(true)
 }
 
+/// The largest graph.json that is read. It was 64 KiB while the file held
+/// two fields. With `order` it grows with the notes (a path for each), and
+/// 64 KiB is about a thousand of them.
+pub(crate) const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
+
+/// The step between two listed siblings. The sidebar sorts by the number,
+/// smallest first; the gaps leave room for a person to put a row between
+/// two others without renumbering.
+pub(crate) const ORDER_STEP: u64 = 1024;
+
+/// The order the source asks for: `"order"` in graph.json, a list of the
+/// paths of notes and folders as they were captured, each in the place it
+/// should have among its siblings.
+///
+/// - A sibling that is listed gets ORDER_STEP, 2 × ORDER_STEP, … in the
+///   order the list names them under their parent.
+/// - In a parent with at least one listed child, the children that are NOT
+///   listed come after the listed ones, folders first and then by path. They
+///   must get a number too: a row with no number counts as 0 in the sidebar
+///   and would come before every listed row.
+/// - A parent with no listed child is left alone: its rows get no number,
+///   as in every import before this.
+///
+/// A path that names nothing that was captured, a path named twice (the
+/// first counts), and an entry that is not text are each reported and passed
+/// over. They never fail the import.
+fn order(
+    plan: &mut Plan,
+    entries: &[Input],
+    read: &mut impl FnMut(usize) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let Some(manifest) = entries.iter().find(|e| e.path == "graph.json" && e.kind == "attachment") else {
+        return Ok(());
+    };
+    let bytes = read_verified(manifest, read)?;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(());
+    };
+    let Some(listed) = value.get("order") else {
+        return Ok(());
+    };
+    let Some(listed) = listed.as_array() else {
+        issue(&mut plan.issues, "graph.json", "unmapped_export_order", "order is not a list of paths; no order was taken from it");
+        return Ok(());
+    };
+    // Every row that can be ordered: (parent id, is a document, path, id).
+    let mut rows: Vec<(String, bool, String, String)> = plan
+        .folders
+        .iter()
+        .map(|folder| (folder.parent_id.clone(), false, folder.path.clone(), folder.id.clone()))
+        .chain(plan.documents.iter().map(|doc| (doc.parent_id.clone(), true, doc.path.clone(), doc.id.clone())))
+        .collect();
+    rows.sort();
+    let by_path: BTreeMap<&str, usize> = rows.iter().enumerate().map(|(index, row)| (row.2.as_str(), index)).collect();
+    let mut claimed: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let (mut unknown, mut repeated, mut not_text) = (0usize, 0usize, 0usize);
+    for entry in listed {
+        let Some(path) = entry.as_str() else {
+            not_text += 1;
+            continue;
+        };
+        let Some(index) = by_path.get(path) else {
+            unknown += 1;
+            continue;
+        };
+        if !seen.insert(*index) {
+            repeated += 1;
+            continue;
+        }
+        claimed.entry(rows[*index].0.clone()).or_default().push(*index);
+    }
+    for (count, what) in [
+        (unknown, "path(s) in order name no captured note or folder"),
+        (repeated, "path(s) in order are named more than once; the first place counts"),
+        (not_text, "entry(ies) in order are not text"),
+    ] {
+        if count > 0 {
+            issue(&mut plan.issues, "graph.json", "unmapped_export_order", format!("{count} {what}; passed over"));
+        }
+    }
+    // The rows of each parent, found once. `rows` is sorted by parent, then
+    // folders before documents, then path: the order the unlisted siblings
+    // keep among themselves.
+    let mut by_parent: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        by_parent.entry(row.0.as_str()).or_default().push(index);
+    }
+    for (parent, first) in claimed {
+        let mut place = 0u64;
+        let rest: Vec<usize> = by_parent
+            .get(parent.as_str())
+            .map(|siblings| siblings.iter().copied().filter(|index| !seen.contains(index)).collect())
+            .unwrap_or_default();
+        for index in first.into_iter().chain(rest) {
+            place += ORDER_STEP;
+            plan.order.insert(rows[index].3.clone(), place);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn augment(
     plan: &mut Plan,
     entries: &[Input],
     read: &mut impl FnMut(usize) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
+    order(plan, entries, read)?;
     let mut headers = BTreeMap::new();
     let mut ids = BTreeMap::<String, Vec<usize>>::new();
     for doc in &plan.documents {

@@ -140,6 +140,17 @@ pub(crate) fn rewrite_original_manifests_under(root: &Path) -> Result<usize, Str
             rewrite_original_manifest_local_path(&original_dir)?;
             count += 1;
         }
+        // An earlier version of an artifact file is kept the same way, in a
+        // folder of its own, and its manifest names its own place too.
+        if let Ok(revisions) = fs::read_dir(entry.path().join("revisions")) {
+            for revision in revisions.flatten() {
+                let revision_dir = revision.path();
+                if revision_dir.join("manifest.json").is_file() {
+                    rewrite_original_manifest_local_path(&revision_dir)?;
+                    count += 1;
+                }
+            }
+        }
     }
     Ok(count)
 }

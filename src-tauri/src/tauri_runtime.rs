@@ -74,6 +74,7 @@ pub(crate) fn setup_native_app(app: &mut App) -> Result<(), Box<dyn Error>> {
         eprintln!("Garden search diagnostics unavailable; continuing without the release log");
     }
     bootstrap_runtime_mode_globals(app.handle().clone(), mode);
+    crate::quick_note_shortcut::register_saved_shortcut(app.handle().clone());
     Ok(())
 }
 
@@ -263,6 +264,13 @@ pub(crate) fn build_mock_app_for_tests(with_state: bool) -> AppHandle {
 /// dir. A per-module mutex is insufficient — different test modules would hold
 /// different mutexes and still race the env var. Every such test must lock THIS
 /// mutex so their profiles cannot stomp each other.
+///
+/// Take it with `.lock().unwrap_or_else(|poisoned| poisoned.into_inner())`,
+/// never `.unwrap()`: a test that panics while it holds the lock poisons it,
+/// and with `.unwrap()` every later test that takes it fails too. Two failing
+/// tests showed as eleven that way for weeks (2026-11-30). The lock guards an
+/// environment variable that each test sets again for itself, so there is no
+/// state to distrust after a panic.
 #[cfg(all(test, feature = "headless"))]
 pub(crate) fn profile_env_serial() -> &'static std::sync::Mutex<()> {
     static T: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -403,20 +411,22 @@ fn prune_completion_ledger_on_startup(app_handle: AppHandle) {
 /// pulls them via the `get_hosted_credentials` Tauri command after boot.
 #[cfg(feature = "desktop")]
 fn bootstrap_runtime_mode_globals(app_handle: AppHandle, mode: RuntimeMode) {
+    let mode_str = mode.as_str();
+    let native_local = mode.is_local();
+    let script = format!(
+        r#"(() => {{
+                  globalThis.__MN_RUNTIME_MODE__ = "{mode_str}";
+                  globalThis.__MN_NATIVE_LOCAL__ = {native_local};
+                }})();"#
+    );
+    // A window opened later runs the same script before its page does.
+    crate::window_settings::remember_runtime_globals_script(script.clone());
     crate::app_runtime::async_runtime::spawn(async move {
-        let mode_str = mode.as_str();
-        let native_local = mode.is_local();
         for attempt in 1..=5 {
             tokio::time::sleep(Duration::from_millis(750 * attempt)).await;
             let Some(window) = app_handle.get_webview_window("main") else {
                 continue;
             };
-            let script = format!(
-                r#"(() => {{
-                  globalThis.__MN_RUNTIME_MODE__ = "{mode_str}";
-                  globalThis.__MN_NATIVE_LOCAL__ = {native_local};
-                }})();"#
-            );
             if let Err(error) = window.eval(&script) {
                 log::debug!("runtime-mode bootstrap eval attempt {attempt} failed: {error}");
                 continue;

@@ -238,6 +238,7 @@ pub(crate) enum KnownCrdtKind {
     BlockInsert,
     BlockUpdate,
     BlockEditText,
+    BlockReplaceText,
     BlockDelete,
     WorkspaceCreateDocument,
     WorkspaceUpdateDocument,
@@ -252,6 +253,7 @@ pub(crate) enum KnownCrdtKind {
     WorkspaceDeleteArtifact,
     WorkspaceCreateWire,
     WorkspaceRefreshWire,
+    WorkspaceRefreshWires,
     WorkspaceDeleteWire,
 }
 
@@ -278,6 +280,7 @@ impl KnownCrdtKind {
             Self::BlockInsert => "block.insert",
             Self::BlockUpdate => "block.update",
             Self::BlockEditText => "block.editText",
+            Self::BlockReplaceText => "block.replaceText",
             Self::BlockDelete => "block.delete",
             Self::WorkspaceCreateDocument => "workspace.createDocument",
             Self::WorkspaceUpdateDocument => "workspace.updateDocument",
@@ -292,6 +295,7 @@ impl KnownCrdtKind {
             Self::WorkspaceDeleteArtifact => "workspace.deleteArtifact",
             Self::WorkspaceCreateWire => "workspace.createWire",
             Self::WorkspaceRefreshWire => "workspace.refreshWire",
+            Self::WorkspaceRefreshWires => "workspace.refreshWires",
             Self::WorkspaceDeleteWire => "workspace.deleteWire",
         }
     }
@@ -311,6 +315,7 @@ impl KnownCrdtKind {
         Self::BlockInsert,
         Self::BlockUpdate,
         Self::BlockEditText,
+        Self::BlockReplaceText,
         Self::BlockDelete,
         Self::WorkspaceCreateDocument,
         Self::WorkspaceUpdateDocument,
@@ -325,6 +330,7 @@ impl KnownCrdtKind {
         Self::WorkspaceDeleteArtifact,
         Self::WorkspaceCreateWire,
         Self::WorkspaceRefreshWire,
+        Self::WorkspaceRefreshWires,
         Self::WorkspaceDeleteWire,
     ];
 }
@@ -345,6 +351,7 @@ pub(crate) fn known_crdt_kind(value: &str) -> Option<KnownCrdtKind> {
         "block.insert" => KnownCrdtKind::BlockInsert,
         "block.update" => KnownCrdtKind::BlockUpdate,
         "block.editText" => KnownCrdtKind::BlockEditText,
+        "block.replaceText" => KnownCrdtKind::BlockReplaceText,
         "block.delete" => KnownCrdtKind::BlockDelete,
         "workspace.createDocument" => KnownCrdtKind::WorkspaceCreateDocument,
         "workspace.updateDocument" => KnownCrdtKind::WorkspaceUpdateDocument,
@@ -359,6 +366,7 @@ pub(crate) fn known_crdt_kind(value: &str) -> Option<KnownCrdtKind> {
         "workspace.deleteArtifact" => KnownCrdtKind::WorkspaceDeleteArtifact,
         "workspace.createWire" => KnownCrdtKind::WorkspaceCreateWire,
         "workspace.refreshWire" => KnownCrdtKind::WorkspaceRefreshWire,
+        "workspace.refreshWires" => KnownCrdtKind::WorkspaceRefreshWires,
         "workspace.deleteWire" => KnownCrdtKind::WorkspaceDeleteWire,
         _ => return None,
     })

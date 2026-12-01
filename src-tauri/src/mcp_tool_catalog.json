@@ -1812,6 +1812,143 @@
       }
     },
     {
+      "name": "find_replace",
+      "description": "Find text across a graph's documents and, when asked, replace it. Without apply it changes nothing: it lists every match by document and block, with the text around it and, when a replacement is given, what each match would become. With apply: true it first captures a restore point, then replaces, one revision per document; pass documents (ids, with the revisions the preview gave) or matches (documentId, blockId, offset, text from the preview) to change only some. A document that changed since the preview is skipped and reported, and read-only documents are never edited. find is literal unless regex is true; a regular expression uses Rust regex syntax (no look-around, no backreferences) and its replacement may name groups as $1 or ${name}. Matching ignores case unless caseSensitive is true. Scope with folderId (the folder and everything under it) or documentIds. Document titles are included only with includeTitles, and comments (what a comment says and the words it quotes) only with comments: true; a preview lists them in their own section, and a changed comment keeps its author and gains editedAt and editedBy. Memories, active and archived, are reached only with extras: true and only by a replace of the whole graph (not one scoped to a folder or to listed documents); a preview lists them in a geist section, and a changed memory keeps who remembered it and gains editedAt and editedBy. The same switch reaches the Diary and the Song, with its past verses; a replace that would change the lines of a verse, or break a Diary entry's limits, leaves it and says so. The Dream Journal is listed read-only and never changed. In the companion document of a PDF's annotations a note is replaced as a comment and a passage quoted from the file is left. proof: true changes nothing and answers a different question: every place on disk where this graph still holds the text, past states (version history, restore points) and the app's own records (the operation journal, the RDF store's files) included, as places with counts; it reads what is saved, and names what it does not read.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "graphId",
+          "find"
+        ],
+        "properties": {
+          "graphId": {
+            "type": "string"
+          },
+          "find": {
+            "type": "string",
+            "minLength": 1
+          },
+          "replacement": {
+            "type": "string",
+            "description": "What each match becomes. An empty string deletes the match. Required with apply."
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "caseSensitive": {
+            "type": "boolean"
+          },
+          "wholeWord": {
+            "type": "boolean"
+          },
+          "includeTitles": {
+            "type": "boolean"
+          },
+          "comments": {
+            "type": "boolean",
+            "description": "Also reach comments on documents. Off unless true."
+          },
+          "extras": {
+            "type": "boolean",
+            "description": "Also reach the graph-wide Geist stores: memories, the Diary and the Song. Off unless true; ignored, and said so, when the replace is scoped."
+          },
+          "geistItems": {
+            "type": "array",
+            "description": "With apply and extras: change only these, each { kind: \"memory\", number }, { kind: \"diary\", agent, number } or { kind: \"song\", observer, id } as the preview gave it.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "commentItems": {
+            "type": "array",
+            "description": "With apply and comments: change only these comments, each { documentId, commentId } as the preview gave it.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "folderId": {
+            "type": "string"
+          },
+          "documentIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "false or absent: preview only. true: capture a restore point, then replace."
+          },
+          "redact": {
+            "type": "boolean",
+            "description": "With apply: a redaction. Every match in the whole graph (no folderId, documentIds or chosen items), with titles, comments and the Geist stores, and with NO restore point: it cannot be undone. It also changes folder names, rating tags and the titles memories recorded, and it ends with the proof in the same answer. Being built in steps: the answer's note names what this build does not clear yet."
+          },
+          "proof": {
+            "type": "boolean",
+            "description": "Read-only. Instead of a preview, list every place on disk where this graph holds the text, with counts. Not with apply."
+          },
+          "restorePoint": {
+            "type": "boolean",
+            "description": "With apply. true or absent: capture a restore point first. false: do not; the replace then cannot be undone, and no new copy of the replaced text is kept."
+          },
+          "documents": {
+            "type": "array",
+            "description": "With apply: change only these documents. Each is an id, or { documentId, expectedRevision }.",
+            "items": {
+              "type": [
+                "string",
+                "object"
+              ]
+            }
+          },
+          "matches": {
+            "type": "array",
+            "description": "With apply: change only these matches, each { documentId, blockId, offset, text } as the preview gave it.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20000,
+            "description": "Most matches listed in a preview (default 1000). The totals always count every match."
+          },
+          "graph_id": {
+            "type": "string",
+            "description": "Compatibility spelling of graphId. Prefer graphId."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "refresh_wires",
+      "description": "Bring the stored previews of a graph's wires up to date. A wire keeps a copy of each end's title and first 240 characters from when it was made, and a later edit of the block does not change the copy. This rewrites the copies from the documents as they are now: for every wire, or with documentIds only for wires with an end in one of those documents. Only copies that differ are written. find_replace does this by itself for the documents it changes.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "graphId"
+        ],
+        "properties": {
+          "graphId": {
+            "type": "string"
+          },
+          "documentIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "graph_id": {
+            "type": "string",
+            "description": "Compatibility spelling of graphId. Prefer graphId."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "edit_comment",
       "description": "Create, resolve, or delete a comment in a local document Y.Doc comments map, optionally anchoring it to matching block text with a commentMark.",
       "inputSchema": {
@@ -2752,7 +2889,7 @@
     },
     {
       "name": "make_document_editable",
-      "description": "Clear readOnly for an ordinary uploaded or ingested document. Immutable derived Geist views cannot be made editable; those requests fail without changing their flags or contents. Check derived/readOnlyOwner on read_document or get_workspace results before offering this action.",
+      "description": "Set editability for an ordinary document. editable defaults to true and clears readOnly; editable false sets readOnly to lock the document against accidental edits. Immutable derived Geist views cannot be changed; those requests fail without changing their flags or contents. Check derived/readOnlyOwner on read_document or get_workspace results before offering this action.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2770,6 +2907,10 @@
           },
           "documentId": {
             "type": "string"
+          },
+          "editable": {
+            "type": "boolean",
+            "description": "True unlocks the document (the default); false locks it read-only."
           },
           "agent": {
             "type": "string",

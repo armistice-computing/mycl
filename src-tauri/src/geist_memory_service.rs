@@ -45,7 +45,7 @@ pub(super) async fn mcp_local_remember(
     let number = store.next_number;
     let next = number.checked_add(1).ok_or("memory number space exhausted")?;
     let now = timestamp();
-    let memory = LocalMemoryRecord {
+    let memory = LocalMemoryRecord { edited_at: None, edited_by: None,
         anchors,
         number, block_id: format!("memory-{number}"), content,
         created_at: now.clone(), last_active: now,
@@ -348,7 +348,7 @@ fn append_memory_queue(app: &AppHandle, graph_id: &str, contents: &[String]) -> 
         let block_id = format!("memory-{number}");
         store.memories.insert(
             number.to_string(),
-            LocalMemoryRecord {
+            LocalMemoryRecord { edited_at: None, edited_by: None,
                 anchors: Vec::new(),
                 number,
                 block_id,

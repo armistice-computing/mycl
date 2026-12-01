@@ -227,15 +227,15 @@ pub(crate) fn assemble_tracked<R: std::io::Read + std::io::Seek>(
             &mut txn,
             "folders",
             &plan.root_id,
-            json!({"id":plan.root_id,"title":plan.folder_name,"parentId":null,"section":"documents"}),
+            json!({"id":plan.root_id,"name":plan.folder_name,"parentId":null,"section":"documents"}),
         );
         for folder in &plan.folders {
-            put(
-                &mut txn,
-                "folders",
-                &folder.id,
-                json!({"id":folder.id,"title":folder.path.rsplit('/').next().unwrap_or(&folder.path),"parentId":folder.parent_id,"section":"documents"}),
-            );
+            let mut row = json!({"id":folder.id,"name":folder.path.rsplit('/').next().unwrap_or(&folder.path),"parentId":folder.parent_id,"section":"documents"});
+            // The place the source gave it among its siblings, when it gave one.
+            if let Some(order) = plan.order.get(&folder.id) {
+                row["order"] = json!(order);
+            }
+            put(&mut txn, "folders", &folder.id, row);
         }
     }
     let store = crate::rdf_service::open_graph_store(dir)?;
@@ -244,7 +244,7 @@ pub(crate) fn assemble_tracked<R: std::io::Read + std::io::Seek>(
             &mut workspace.transact_mut(),
             "folders",
             folder,
-            json!({"id":folder,"title":plan.tags.folder_title.as_deref().ok_or("tag folder title missing")?,"parentId":plan.root_id,"section":"documents"}),
+            json!({"id":folder,"name":plan.tags.folder_title.as_deref().ok_or("tag folder title missing")?,"parentId":plan.root_id,"section":"documents"}),
         );
     }
     for (index, hub) in plan.tags.hubs.iter().enumerate() {
@@ -387,12 +387,11 @@ pub(crate) fn assemble_tracked<R: std::io::Read + std::io::Seek>(
         crate::storage::write_json(&original_dir.join("manifest.json"), &manifest)
             .map_err(|e| e.to_string())?;
         let mut txn = workspace.transact_mut();
-        put(
-            &mut txn,
-            "documents",
-            &document.id,
-            json!({"id":document.id,"title":document.title,"parentId":document.parent_id,"createdAt":created_ms,"updatedAt":updated_ms,"sf_storageKey":format!("local://documents/{}/original/{stored}",document.id),"sf_originalFilename":filename,"sf_mimeType":"text/markdown","sf_sizeBytes":note.original.len()}),
-        );
+        let mut row = json!({"id":document.id,"title":document.title,"parentId":document.parent_id,"createdAt":created_ms,"updatedAt":updated_ms,"sf_storageKey":format!("local://documents/{}/original/{stored}",document.id),"sf_originalFilename":filename,"sf_mimeType":"text/markdown","sf_sizeBytes":note.original.len()});
+        if let Some(order) = plan.order.get(&document.id) {
+            row["order"] = json!(order);
+        }
+        put(&mut txn, "documents", &document.id, row);
         drop(txn);
         crate::document_meaningful_object::reconcile_document_record(&store, &record)?;
         checkpoint(plan.tags.hubs.len() + index + 1)?;
@@ -775,6 +774,40 @@ mod tests {
             })
             .collect();
         (graph, plan, notes)
+    }
+
+    /// The order the plan carries is written on the sidebar rows, and a row
+    /// the plan gives no order has none.
+    #[test]
+    fn planned_order_is_written_on_the_published_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let (graph, mut plan, mut notes) = fixture(root.path());
+        let a = plan.documents.iter().find(|d| d.path == "Folder/A.md").unwrap().id.clone();
+        let b = plan.documents.iter().find(|d| d.path == "Folder/B.md").unwrap().id.clone();
+        let folder = plan.folders.iter().find(|f| f.path == "Folder").unwrap().id.clone();
+        plan.order.insert(b.clone(), 1024);
+        plan.order.insert(folder.clone(), 2048);
+        let destination = crate::vault_inline_links::Destination {
+            graph_id: graph.graph_id.clone(),
+            incarnation: graph.incarnation_id.clone().unwrap(),
+            operation_id: graph.created_by_operation_id.clone().unwrap(),
+        };
+        let resolver = crate::vault_inline_links::Resolver::new(&plan);
+        for note in &mut notes {
+            resolver.install(note, &destination).unwrap();
+        }
+        let target = root.path().join("graphs/new-vault");
+        let staged = assemble(root.path(), graph, &plan, &notes, |_| Ok(())).unwrap();
+        staged.publish(|| Ok(())).unwrap();
+        let snapshot = crate::workspace_record_store::read_workspace_record(&target, "new-vault").unwrap().snapshot.unwrap();
+        let row = |collection: &str, id: &str| {
+            snapshot[collection].as_array().unwrap().iter().find(|row| row["id"] == id).cloned().unwrap_or_else(|| panic!("no {collection} row {id}: {snapshot}"))
+        };
+        assert_eq!(row("documents", &b)["order"].as_f64(), Some(1024.0), "{}", row("documents", &b));
+        assert_eq!(row("folders", &folder)["order"].as_f64(), Some(2048.0), "{}", row("folders", &folder));
+        // A row with no order in the plan is written without one, and the
+        // workspace reads that back as 0, as for every import before this.
+        assert_eq!(row("documents", &a)["order"].as_f64(), Some(0.0), "{}", row("documents", &a));
     }
 
     #[test]

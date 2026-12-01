@@ -161,6 +161,7 @@ fn derived_make_editable_rejects_before_enqueue_without_changing_flags_or_rdf() 
         for args in [
             json!({"graph_id": GRAPH, "document_id": id, "force": true}),
             json!({"graphId": GRAPH, "documentId": id, "force": true}),
+            json!({"graphId": GRAPH, "documentId": id, "editable": false}),
         ] {
             rejected(block_on(
                 crate::mcp_workspace_crdt_service::mcp_local_make_document_editable(
@@ -175,6 +176,54 @@ fn derived_make_editable_rejects_before_enqueue_without_changing_flags_or_rdf() 
             );
             assert_eq!(snapshot(app, dir, &id), before);
         }
+    });
+}
+
+#[test]
+fn ordinary_document_lock_and_unlock_round_trip_through_the_same_tool() {
+    isolated(|app, dir| {
+        let id = "ordinary-reference";
+        queue(
+            app,
+            "workspace.createDocument",
+            None,
+            json!({"documentId": id, "title": "Ordinary reference"}),
+        )
+        .unwrap();
+        assert_eq!(workspace_entry(dir, id)["readOnly"], false);
+
+        let before = journal(app);
+        let error = block_on(
+            crate::mcp_workspace_crdt_service::mcp_local_make_document_editable(
+                app.clone(),
+                &json!({"graphId": GRAPH, "documentId": id, "editable": "false"}),
+            ),
+        )
+        .expect_err("a non-boolean editable value must be rejected");
+        assert!(error.contains("editable must be a boolean"), "{error}");
+        assert_eq!(journal(app), before);
+
+        let locked = block_on(
+            crate::mcp_workspace_crdt_service::mcp_local_make_document_editable(
+                app.clone(),
+                &json!({"graphId": GRAPH, "documentId": id, "editable": false}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(locked["readOnly"], true);
+        assert_eq!(locked["editable"], false);
+        assert_eq!(workspace_entry(dir, id)["readOnly"], true);
+
+        let unlocked = block_on(
+            crate::mcp_workspace_crdt_service::mcp_local_make_document_editable(
+                app.clone(),
+                &json!({"graphId": GRAPH, "documentId": id}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(unlocked["readOnly"], false);
+        assert_eq!(unlocked["editable"], true);
+        assert_eq!(workspace_entry(dir, id)["readOnly"], false);
     });
 }
 

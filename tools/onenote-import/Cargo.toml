@@ -1,0 +1,16 @@
+[package]
+name = "onenote-import"
+version = "0.6.0"
+edition = "2021"
+publish = false
+description = "Turn a folder of OneNote section files into a Markdown folder that Mycl's vault import takes"
+
+# A tool of its own, outside the app's workspace: the app does not link the
+# OneNote parser (MPL-2.0).
+[workspace]
+
+[dependencies]
+onenote_parser = "=2.1.0"
+typed-path = "0.12"
+# The last step of writing: a rename that never replaces what is there.
+rustix = { version = "1.1", features = ["fs"] }

@@ -12,7 +12,10 @@
 //! Tauri's default menu minus Edit > Select All (see there).
 
 use serde::Serialize;
-use tauri::menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, Submenu, SubmenuBuilder};
+use tauri::menu::{
+    AboutMetadata, AboutMetadataBuilder, CheckMenuItemBuilder, Menu, MenuItemBuilder, Submenu,
+    SubmenuBuilder,
+};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::app_menu_spec::{AppMenuItemSpec, AppMenuSpec, APP_MENU_EVENT, COMMAND_ID_PREFIX};
@@ -20,6 +23,8 @@ use crate::app_menu_spec::{AppMenuItemSpec, AppMenuSpec, APP_MENU_EVENT, COMMAND
 #[derive(Clone, Serialize)]
 struct AppMenuEventPayload {
     id: String,
+    /// Label of the window the click is for.
+    window: String,
 }
 
 /// Tauri's default macOS menu, minus Edit > Select All.
@@ -114,13 +119,41 @@ fn build_submenu<R: Runtime>(
     builder.build().map_err(|e| e.to_string())
 }
 
+/// What About shows. macOS fills its own About panel from the bundle's
+/// Info.plist, so it gets nothing here. Elsewhere the menu library opens a
+/// dialog only when it is given these details: with none, About does nothing
+/// (muda 0.17, platform_impl/gtk). The version is the one tauri.conf.json
+/// names, so the dialog is how a person finds which Mycl they run.
+fn about_metadata<R: Runtime>(app: &AppHandle<R>) -> Option<AboutMetadata<'_>> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let info = app.package_info();
+    Some(
+        AboutMetadataBuilder::new()
+            .name(Some(info.name.clone()))
+            .version(Some(info.version.to_string()))
+            .comments(Some("A local knowledge graph that people and agents write in together."))
+            .license(Some(
+                "PolyForm Noncommercial License 1.0.0. Mycl also holds software and fonts by \
+                 other people, each under its own licence: Settings → Help → Show notices.",
+            ))
+            .website(Some("https://github.com/armistice-computing/mycl"))
+            .website_label(Some("Mycl on GitHub"))
+            .icon(app.default_window_icon().cloned())
+            .build(),
+    )
+}
+
 /// Build the whole menu bar from `spec`.
 pub(crate) fn build_app_menu<R: Runtime>(
     app: &AppHandle<R>,
     spec: &AppMenuSpec,
 ) -> Result<Menu<R>, String> {
     let app_name = app.package_info().name.clone();
-    let mut app_builder = SubmenuBuilder::new(app, &app_name).about(None).separator();
+    let mut app_builder = SubmenuBuilder::new(app, &app_name)
+        .about(about_metadata(app))
+        .separator();
     for item in &spec.app_items {
         app_builder = push_item(app, app_builder, item)?;
     }
@@ -157,21 +190,43 @@ pub(crate) fn build_app_menu<R: Runtime>(
 /// Replace the menu bar with the frontend's commands. Synchronous on purpose:
 /// Tauri runs synchronous commands on the main thread, where AppKit menus
 /// must be built.
+///
+/// There is one menu bar and there can be several windows, each sending its
+/// own spec. The menu belongs to the window that last gained focus: a spec
+/// from any other window is ignored, and the answer is `false`. A window
+/// sends its spec again when it gains focus.
 #[tauri::command]
-pub(crate) fn set_app_menu(app: AppHandle, spec: AppMenuSpec) -> Result<(), String> {
+pub(crate) fn set_app_menu(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    spec: AppMenuSpec,
+) -> Result<bool, String> {
+    if window.label() != crate::window_settings::menu_window_label(&app) {
+        return Ok(false);
+    }
     let result = build_app_menu(&app, &spec)
         .and_then(|menu| app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string()));
     match &result {
-        Ok(()) => log::info!("app menu set: {} menus", spec.menus.len()),
+        Ok(()) => log::info!("app menu set by {}: {} menus", window.label(), spec.menus.len()),
         Err(error) => log::warn!("app menu refused: {error}"),
     }
-    result
+    result.map(|()| true)
 }
 
-/// Forward a click on a frontend command to the webview as `app-menu`.
+/// Forward a click on a frontend command to the page as `app-menu`.
+///
+/// The event reaches every window, because a page listens without naming a
+/// window. `window` says which one the click is for, the window that last
+/// gained focus; a page whose own label differs does nothing. A page that
+/// does not read `window` (one built before there were several windows) runs
+/// the command, which is right while it is the only window.
 pub(crate) fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: tauri::menu::MenuEvent) {
     let Some(id) = event.id().as_ref().strip_prefix(COMMAND_ID_PREFIX) else { return };
-    if let Err(error) = app.emit(APP_MENU_EVENT, AppMenuEventPayload { id: id.to_string() }) {
+    let payload = AppMenuEventPayload {
+        id: id.to_string(),
+        window: crate::window_settings::menu_window_label(app),
+    };
+    if let Err(error) = app.emit(APP_MENU_EVENT, payload) {
         log::warn!("app menu event {id} was not delivered: {error}");
     }
 }

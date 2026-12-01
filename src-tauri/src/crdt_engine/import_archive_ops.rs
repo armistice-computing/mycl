@@ -156,6 +156,7 @@ pub fn parse_graph_archive(tar_gz_bytes: &[u8]) -> Result<ParsedGraphArchive, St
         if !original_entry_path_is_valid(entry_path)
             && !geist_entry_path_is_valid(entry_path)
             && !region_entry_path_is_valid(entry_path)
+            && !artifact_revision_entry_path_is_valid(entry_path)
         {
             continue;
         }
@@ -262,16 +263,21 @@ pub(crate) fn filter_reserved_projection_quads(
     (kept, dropped)
 }
 
-/// Geist authority files travel under `memory/`, `narrative/`, and
-/// `values/` (2026-08 format extension, additive). Bounded depth, plain
+/// Geist authority files travel under `memory/`, `narrative/`, `values/`
+/// (2026-08 format extension, additive) and `diary/` (2026-11-27). Bounded depth, plain
 /// relative segments only — extraction joins these directly under the new
 /// graph dir, so the validator is the write boundary.
-fn geist_entry_path_is_valid(path: &str) -> bool {
+pub(crate) fn geist_entry_path_is_valid(path: &str) -> bool {
+    // The dream choices are three named files, not a folder: nothing else
+    // under `dreaming/` is accepted.
+    if crate::graph_archive_export::DREAM_CHOICE_FILES.contains(&path) {
+        return true;
+    }
     let segments: Vec<&str> = path.split('/').collect();
     if segments.len() < 2 || segments.len() > 6 {
         return false;
     }
-    matches!(segments[0], "memory" | "narrative" | "values")
+    crate::graph_archive_export::GEIST_ROOTS.contains(&segments[0])
         && segments.iter().all(|segment| {
             !segment.is_empty()
                 && *segment != ".."
@@ -283,7 +289,7 @@ fn geist_entry_path_is_valid(path: &str) -> bool {
 /// Exactly `artifact-regions/{wireId}.json`: the regions side store (step
 /// 3). The wire id is a local id, so the file lands where the sweep at the
 /// first persist can judge it (a dropped wire's file goes then).
-fn region_entry_path_is_valid(path: &str) -> bool {
+pub(crate) fn region_entry_path_is_valid(path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     segments.len() == 2
         && segments[0] == crate::artifact_regions::REGIONS_DIR
@@ -292,16 +298,38 @@ fn region_entry_path_is_valid(path: &str) -> bool {
             .is_some_and(|stem| crate::ids::validate_local_id(stem, "wire_id").is_ok())
 }
 
+/// An earlier version of an artifact file, or the list of them:
+/// `artifacts/{artifact_id}/revisions/index.json` and
+/// `artifacts/{artifact_id}/revisions/{revision_id}/{filename}`. Nothing
+/// else under an artifact's folder is taken from an archive.
+pub(crate) fn artifact_revision_entry_path_is_valid(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain = |segment: &str| {
+        !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\\')
+    };
+    if segments.len() < 4 || segments[0] != "artifacts" || segments[2] != "revisions" {
+        return false;
+    }
+    if crate::ids::validate_local_id(segments[1], "artifact_id").is_err() {
+        return false;
+    }
+    match segments.len() {
+        4 => segments[3] == "index.json",
+        5 => crate::ids::validate_local_id(segments[3], "revision_id").is_ok() && plain(segments[4]),
+        _ => false,
+    }
+}
+
 /// Exactly `{artifacts|images|documents}/{entity_id}/original/{filename}` —
 /// four non-empty segments, fixed root and `original` marker. Anything else
 /// (including nested subdirectories) is not an original entry and is ignored,
 /// which keeps extraction confined to well-known graph-dir locations.
-fn original_entry_path_is_valid(path: &str) -> bool {
+pub(crate) fn original_entry_path_is_valid(path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     if segments.len() != 4 {
         return false;
     }
-    matches!(segments[0], "artifacts" | "images" | "documents")
+    crate::graph_archive_export::ORIGINAL_ROOTS.contains(&segments[0])
         && !segments[1].is_empty()
         && segments[2] == "original"
         && !segments[3].is_empty()
@@ -748,6 +776,95 @@ fn encode_full_state(doc: &Doc) -> Vec<u8> {
     txn.encode_state_as_update_v1(&StateVector::default())
 }
 
+/// A workspace state for an export: the same workspace without the records
+/// of referenced files and without the wires to them.
+///
+/// A referenced file stays where the person keeps it, and its record holds
+/// that place (`source.path`): a folder of this computer, with the person's
+/// account name in it. The import has always dropped these records ("a
+/// reference does not travel"), so nothing is lost by leaving them out of
+/// the archive; until 2026-11-30 they went out in it all the same. The state
+/// is written again from a fresh document, so the removed records are not in
+/// its bytes.
+pub(crate) fn workspace_state_without_references(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let doc = Doc::new();
+    apply_full_update(&doc, bytes, "workspace")?;
+    let removed = {
+        let mut txn = doc.transact_mut();
+        let artifacts = txn.get_or_insert_map("artifacts");
+        let referenced: Vec<String> = artifacts
+            .iter(&txn)
+            .filter_map(|(id, out)| match out {
+                Out::YMap(child) => match child.get(&txn, "mode") {
+                    Some(Out::Any(Any::String(mode))) if &*mode == "referenced" => Some(id.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for id in &referenced {
+            artifacts.remove(&mut txn, id);
+            super::workspace_ops::remove_wires_targeting_artifact(&mut txn, id);
+        }
+        referenced.len()
+    };
+    if removed == 0 {
+        return Ok(bytes.to_vec());
+    }
+    Ok(encode_full_state(&doc))
+}
+
+#[cfg(test)]
+mod workspace_state_without_references_tests {
+    use super::*;
+
+    #[test]
+    fn an_exported_workspace_names_no_referenced_file() {
+        let doc = Doc::new();
+        {
+            let mut txn = doc.transact_mut();
+            let artifacts = txn.get_or_insert_map("artifacts");
+            let kept: MapRef = artifacts.insert(&mut txn, "art-kept", yrs::MapPrelim::default());
+            kept.insert(&mut txn, "mode", "stored");
+            kept.insert(&mut txn, "title", "a stored file");
+            let gone: MapRef = artifacts.insert(&mut txn, "art-ref", yrs::MapPrelim::default());
+            gone.insert(&mut txn, "mode", "referenced");
+            gone.insert(&mut txn, "title", "a referenced file");
+            gone.insert(
+                &mut txn,
+                "source",
+                Any::from(HashMap::from([("path".to_string(), Any::from("/Users/somebody/Private/taxes.pdf"))])),
+            );
+            let wires = txn.get_or_insert_map("wires");
+            let wire: MapRef = wires.insert(&mut txn, "wire-1", yrs::MapPrelim::default());
+            wire.insert(&mut txn, "targetArtifactId", "art-ref");
+            let other: MapRef = wires.insert(&mut txn, "wire-2", yrs::MapPrelim::default());
+            other.insert(&mut txn, "targetArtifactId", "art-kept");
+        }
+        let before = encode_full_state(&doc);
+        assert!(String::from_utf8_lossy(&before).contains("/Users/somebody"), "the fixture holds the path");
+
+        let after = workspace_state_without_references(&before).expect("state for export");
+        let text = String::from_utf8_lossy(&after);
+        assert!(!text.contains("/Users/somebody") && !text.contains("taxes.pdf"), "the path is gone from the bytes");
+
+        let read = Doc::new();
+        apply_full_update(&read, &after, "exported workspace").expect("the exported state loads");
+        let txn = read.transact();
+        let artifacts = txn.get_map("artifacts").expect("artifacts");
+        assert!(artifacts.get(&txn, "art-kept").is_some(), "a stored file's record stays");
+        assert!(artifacts.get(&txn, "art-ref").is_none(), "a referenced file's record goes");
+        let wires = txn.get_map("wires").expect("wires");
+        assert!(wires.get(&txn, "wire-2").is_some() && wires.get(&txn, "wire-1").is_none(), "and only its wires go");
+
+        // A workspace with no referenced file is exported byte for byte.
+        let plain = Doc::new();
+        plain.transact_mut().get_or_insert_map("artifacts");
+        let plain_bytes = encode_full_state(&plain);
+        assert_eq!(workspace_state_without_references(&plain_bytes).unwrap(), plain_bytes);
+    }
+}
+
 fn apply_full_update(doc: &Doc, bytes: &[u8], what: &str) -> Result<(), String> {
     let update =
         Update::decode_v1(bytes).map_err(|error| format!("decode {what} Y.Doc update: {error}"))?;
@@ -1069,6 +1186,11 @@ pub(crate) async fn apply_classified(
             })?;
             original_files_imported += 1;
         }
+        // The dream settings came with the files. Consent to nightly
+        // dreaming was given for the graph the archive was made from, not
+        // for this new one.
+        crate::dreaming::graph_settings::withhold_nightly_consent(&graph_dir)
+            .map_err(ApplyOperationError::retryable_after_hot_commit)?;
         for root in ["artifacts", "images", "documents"] {
             if let Err(error) = crate::original_file_manifest_store::rewrite_original_manifests_under(
                 &graph_dir.join(root),

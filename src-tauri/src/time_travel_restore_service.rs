@@ -56,9 +56,22 @@ pub(crate) fn start_restore(
             RESTORE_POINT_MIN_RESTORABLE_SCHEMA_VERSION
         )));
     }
+    // An archive point keeps every document's state inside its archive, so
+    // it is the archive file that must be there. (Until the evening of
+    // 2026-11-27 the check below ran for archive points too and refused
+    // every one of them: the tests had called the job directly and never
+    // came through this door.)
+    if manifest.archive.is_some() {
+        if !crate::time_travel_archive::archive_path(&graph_dir, restore_point_id).is_file() {
+            return Err(AppError::validation(format!(
+                "restore point {restore_point_id} has lost its archive file"
+            )));
+        }
+    }
     let docs_without_bytes: Vec<&str> = manifest
         .documents
         .iter()
+        .filter(|_| manifest.archive.is_none())
         .filter(|d| d.ydoc_bytes_path.is_none())
         .map(|d| d.document_id.as_str())
         .collect();
@@ -264,6 +277,26 @@ fn run_restore_under_graph_lease(
     // Drop also runs if a restore worker unwinds after replacing files.
     drop(invalidate_rooms);
 
+    // Only now, with every room that was open before the restore closed, are
+    // the pages made from the Geist stores rebuilt. A page write goes through
+    // the workspace room; done earlier, it went through the room that still
+    // held the pre-restore workspace, and saving it put that old workspace
+    // back over the restored one. A failure here is a warning in the result
+    // and does not undo the restore: the stores themselves are right.
+    let outcome = outcome.map(|mut success| {
+        if success["geistStoresRestored"] == json!(true) {
+            let warnings = match existing_graph_dir(app, graph_id) {
+                Ok(graph_dir) => crate::time_travel_geist::reproject(app, &graph_dir, graph_id),
+                Err(error) => vec![error],
+            };
+            for warning in &warnings {
+                log::warn!("restore operation {operation_id}: Geist page not rebuilt: {warning}");
+            }
+            success["geistWarnings"] = json!(warnings);
+        }
+        success
+    });
+
     match outcome {
         Ok(success) => {
             finish_restore_job(&jobs, operation_id, &success)?;
@@ -367,31 +400,54 @@ fn run_phases(
             );
             error
         })?;
-    let derived_views_preserved: Vec<_> = prepared.derived_ids.iter().cloned().collect();
+    let derived_views_preserved: Vec<_> = prepared.derived_ids().iter().cloned().collect();
     let documents_restored = manifest
         .documents
         .iter()
-        .filter(|doc| !prepared.derived_ids.contains(&doc.document_id))
+        .filter(|doc| !prepared.derived_ids().contains(&doc.document_id))
         .count();
     mutation_started.set(true);
-    if let Err(apply_error) = apply_prepared_restore(&graph_dir, &manifest, prepared) {
-        if let Err(rollback_error) = rollback_to_backup(&graph_dir, &backup_pointer_id) {
-            log::error!(
-                "restore operation {operation_id} ROLLBACK failed after apply error: {message}",
-                message = rollback_error.message_ref()
-            );
-        }
-        finish_rolled_back(
-            jobs,
-            operation_id,
-            apply_error.message_ref(),
-            &backup_pointer_id,
-        );
+    let undo = Undo { app, jobs, operation_id, graph_id, graph_dir: &graph_dir, backup_pointer_id: &backup_pointer_id, target: &manifest };
+    let applied = apply_prepared(&graph_dir, &manifest, prepared);
+    let archive_counts = applied.as_ref().ok().cloned().flatten();
+    if let Err(apply_error) = applied {
+        undo.run(apply_error.message_ref());
         return Err(apply_error);
     }
+    // A document made after the point. The workspace that went back does not
+    // list it, but its files are still here, so search would still find it
+    // and its id would still open it. For an archive point it is deleted, as
+    // a person deleting it would. The backup point taken above holds it, so
+    // going to the backup brings it back. (An older point keeps the older
+    // behaviour: the document only leaves the workspace.)
+    let mut documents_removed: Vec<String> = Vec::new();
+    if manifest.archive.is_some() {
+        // What the graph had a moment ago is what the backup point lists.
+        let removal = read_manifest(&graph_dir, &backup_pointer_id).and_then(|backup| {
+            let held = archive_counts.as_ref().map(|counts| counts.held.clone()).unwrap_or_default();
+            remove_documents_not_held(
+                app,
+                graph_id,
+                &graph_dir,
+                &held,
+                backup.documents.iter().map(|doc| doc.document_id.clone()).collect(),
+                Some(&backup_pointer_id),
+            )
+        });
+        match removal {
+            Ok(removed) => documents_removed = removed,
+            Err(error) => {
+                undo.run(error.message_ref());
+                return Err(error);
+            }
+        }
+    }
     if check_cancelled(jobs, operation_id, &graph_dir, &backup_pointer_id)? {
+        // The graph has been changed by now, so a cancel has to put it back.
+        // (Until 2026-11-27 this reported "rolled back" and rolled nothing
+        // back.)
         let error = "restore cancelled after apply".to_string();
-        finish_rolled_back(jobs, operation_id, &error, &backup_pointer_id);
+        undo.run(&error);
         return Err(AppError::conflict(error));
     }
 
@@ -404,15 +460,14 @@ fn run_phases(
         75,
     )?;
     if let Err(error) = rebuild_projections(&graph_dir) {
-        if let Err(rollback_error) = rollback_to_backup(&graph_dir, &backup_pointer_id) {
-            log::error!(
-                "restore operation {operation_id} ROLLBACK failed after rebuild error: {message}",
-                message = rollback_error.message_ref()
-            );
-        }
-        finish_rolled_back(jobs, operation_id, error.message_ref(), &backup_pointer_id);
+        undo.run(error.message_ref());
         return Err(error);
     }
+
+    // The Geist store files went back with the documents (and come back
+    // again if this restore is rolled back). The pages made from them are
+    // rebuilt by the caller, after the rooms that were open are closed.
+    let geist_restored = manifest.geist.is_some() || manifest.archive.is_some();
 
     update_phase(
         jobs,
@@ -423,13 +478,7 @@ fn run_phases(
         90,
     )?;
     if let Err(error) = verify_restored(&graph_dir, &manifest) {
-        if let Err(rollback_error) = rollback_to_backup(&graph_dir, &backup_pointer_id) {
-            log::error!(
-                "restore operation {operation_id} ROLLBACK failed after verify error: {message}",
-                message = rollback_error.message_ref()
-            );
-        }
-        finish_rolled_back(jobs, operation_id, error.message_ref(), &backup_pointer_id);
+        undo.run(error.message_ref());
         return Err(error);
     }
 
@@ -440,6 +489,17 @@ fn run_phases(
         "backupPointerId": backup_pointer_id,
         "documentsRestored": documents_restored,
         "derivedViewsPreserved": derived_views_preserved,
+        "geistStoresRestored": geist_restored,
+        // Only an archive point can say these. `documentsRestored` counts
+        // the documents the point holds; these say what the restore did.
+        "documentsChanged": archive_counts.as_ref().map(|counts| counts.documents_changed),
+        "documentsUnchanged": archive_counts.as_ref().map(|counts| counts.documents_unchanged),
+        "documentsBroughtBack": archive_counts.as_ref().map(|counts| counts.documents_brought_back),
+        // Listed by the point but without state in its archive: not touched.
+        "documentsLeftAlone": archive_counts.as_ref().map(|counts| counts.documents_left_alone.clone()),
+        // Documents made after the point, deleted by this restore. The
+        // backup point holds them.
+        "documentsRemoved": documents_removed,
         "completedAt": clock::timestamp(),
         "state": PHASE_SUCCEEDED,
     }))
@@ -456,18 +516,69 @@ enum DocumentMetadataOutcome {
     SkippedNoMetadata,
 }
 
-fn apply_restore(graph_dir: &Path, manifest: &RestorePointManifest) -> AppResult<()> {
-    let prepared = prepare_restore(graph_dir, manifest)?;
-    apply_prepared_restore(graph_dir, manifest, prepared)
+/// For tests elsewhere in the crate: the file half of a restore, without
+/// the job around it.
+#[cfg(test)]
+pub(crate) fn apply_restore_for_test(graph_dir: &Path, manifest: &RestorePointManifest) -> AppResult<()> {
+    apply_restore(graph_dir, manifest)
 }
 
-fn prepare_restore(graph_dir: &Path, manifest: &RestorePointManifest) -> AppResult<crate::geist_derived_restore::PreservedRestore> {
-    let mut prepared = crate::geist_derived_restore::prepare(graph_dir, manifest)?;
+fn apply_restore(graph_dir: &Path, manifest: &RestorePointManifest) -> AppResult<()> {
+    let prepared = prepare_restore(graph_dir, manifest)?;
+    apply_prepared(graph_dir, manifest, prepared).map(|_| ())
+}
+
+/// A restore point is either an archive (made since 2026-11-27) or the older
+/// bundle of files. Each has its own way to be read and put back; the steps
+/// around them (backup, lease, rebuild, verify, rollback) are the same.
+enum PreparedRestore {
+    Bundle(crate::geist_derived_restore::PreservedRestore),
+    Archive(crate::time_travel_archive::Prepared),
+}
+
+impl PreparedRestore {
+    fn preserved_mut(&mut self) -> &mut crate::geist_derived_restore::PreservedRestore {
+        match self {
+            PreparedRestore::Bundle(preserved) => preserved,
+            PreparedRestore::Archive(prepared) => &mut prepared.preserved,
+        }
+    }
+
+    fn derived_ids(&self) -> &std::collections::BTreeSet<String> {
+        match self {
+            PreparedRestore::Bundle(preserved) => &preserved.derived_ids,
+            PreparedRestore::Archive(prepared) => &prepared.preserved.derived_ids,
+        }
+    }
+}
+
+fn prepare_restore(graph_dir: &Path, manifest: &RestorePointManifest) -> AppResult<PreparedRestore> {
+    let mut prepared = if manifest.archive.is_some() {
+        PreparedRestore::Archive(crate::time_travel_archive::prepare(graph_dir, manifest)?)
+    } else {
+        PreparedRestore::Bundle(crate::geist_derived_restore::prepare(graph_dir, manifest)?)
+    };
     let current = std::fs::read(workspace_ydoc_state_path(graph_dir))
         .map_err(|e| AppError::storage(format!("read current workspace authority for import receipt history: {e}")))?;
-    prepared.workspace_bytes = crate::workspace_receipt_guard::preserve_for_restore(&current, &prepared.workspace_bytes)
+    let preserved = prepared.preserved_mut();
+    preserved.workspace_bytes = crate::workspace_receipt_guard::preserve_for_restore(&current, &preserved.workspace_bytes)
         .map_err(AppError::conflict)?;
     Ok(prepared)
+}
+
+fn apply_prepared(
+    graph_dir: &Path,
+    manifest: &RestorePointManifest,
+    prepared: PreparedRestore,
+) -> AppResult<Option<crate::time_travel_archive::ApplyCounts>> {
+    match prepared {
+        PreparedRestore::Bundle(preserved) => {
+            apply_prepared_restore(graph_dir, manifest, preserved).map(|()| None)
+        }
+        PreparedRestore::Archive(prepared) => {
+            crate::time_travel_archive::apply(graph_dir, manifest, prepared).map(Some)
+        }
+    }
 }
 
 fn apply_prepared_restore(
@@ -529,6 +640,8 @@ fn apply_prepared_restore(
         )
         .map_err(AppError::storage)?;
     }
+    // Memories, the Song and the Diary, when this restore point holds them.
+    crate::time_travel_geist::restore(graph_dir, manifest)?;
     Ok(())
 }
 
@@ -651,9 +764,111 @@ fn verify_restored(graph_dir: &Path, manifest: &RestorePointManifest) -> AppResu
     Ok(())
 }
 
-fn rollback_to_backup(graph_dir: &Path, backup_pointer_id: &str) -> AppResult<()> {
+/// Delete every candidate document that the restore point just applied does
+/// not hold. Read-only pages made by the app are never touched. With
+/// `keep_history_in`, each document's version history is first copied into
+/// that restore point's folder, so going to that point brings the document
+/// back with its history.
+fn remove_documents_not_held(
+    app: &AppHandle,
+    graph_id: &str,
+    graph_dir: &Path,
+    held: &std::collections::BTreeSet<String>,
+    candidates: Vec<String>,
+    keep_history_in: Option<&str>,
+) -> AppResult<Vec<String>> {
+    let mut removed = Vec::new();
+    for id in candidates {
+        if held.contains(&id) {
+            continue;
+        }
+        if crate::geist_derived_view::is_derived(graph_dir, &id).map_err(AppError::storage)? {
+            continue;
+        }
+        let document_dir = graph_dir.join("documents").join(&id);
+        let on_disk = document_dir.join("document.json").is_file()
+            || document_ydoc_state_path(graph_dir, &id).is_file();
+        if !on_disk {
+            // Nothing to delete: a catalog entry without files, or a
+            // document already deleted.
+            continue;
+        }
+        if let Some(restore_point_id) = keep_history_in {
+            let history = document_dir.join("history");
+            if history.is_dir() {
+                let kept = crate::time_travel_archive::history_stash_dir(graph_dir, restore_point_id).join(&id);
+                crate::time_travel_archive::copy_tree(&history, &kept)?;
+            }
+        }
+        crate::document_delete_service::delete_document_for_operation(
+            app.clone(),
+            graph_id.to_string(),
+            id.clone(),
+            None,
+        )
+        .map_err(|error| AppError::storage(format!("remove {id}, which the restore point does not hold: {error}")))?;
+        removed.push(id);
+    }
+    Ok(removed)
+}
+
+/// Putting the graph back after a restore that failed or was cancelled.
+struct Undo<'a> {
+    app: &'a AppHandle,
+    jobs: &'a Arc<LocalJobRegistry>,
+    operation_id: &'a str,
+    graph_id: &'a str,
+    graph_dir: &'a Path,
+    backup_pointer_id: &'a str,
+    target: &'a RestorePointManifest,
+}
+
+impl Undo<'_> {
+    /// Roll back, and finish the job with what really happened: "rolled
+    /// back" only if the rollback worked.
+    fn run(&self, cause: &str) {
+        match rollback_to_backup(self.app, self.graph_id, self.graph_dir, self.backup_pointer_id, self.target) {
+            Ok(()) => finish_rolled_back(self.jobs, self.operation_id, cause, self.backup_pointer_id),
+            Err(rollback_error) => {
+                log::error!(
+                    "restore operation {} ROLLBACK failed: {}",
+                    self.operation_id,
+                    rollback_error.message_ref()
+                );
+                let message = format!(
+                    "{cause}. Putting the graph back as it was also failed: {}. The restore point {} holds the graph as it was before this restore.",
+                    rollback_error.message_ref(),
+                    self.backup_pointer_id
+                );
+                finish_failed(self.jobs, self.operation_id, PHASE_FAILED, &message, Some(self.backup_pointer_id));
+            }
+        }
+    }
+}
+
+fn rollback_to_backup(
+    app: &AppHandle,
+    graph_id: &str,
+    graph_dir: &Path,
+    backup_pointer_id: &str,
+    target: &RestorePointManifest,
+) -> AppResult<()> {
     let backup_manifest = read_manifest(graph_dir, backup_pointer_id)?;
-    apply_restore(graph_dir, &backup_manifest)?;
+    let prepared = prepare_restore(graph_dir, &backup_manifest)?;
+    let applied = apply_prepared(graph_dir, &backup_manifest, prepared)?;
+    // A document the failed restore brought back (deleted before the
+    // restore began, so the backup does not hold it) is deleted again, which
+    // also sets its deletion marker again.
+    if let Some(counts) = applied {
+        remove_documents_not_held(
+            app,
+            graph_id,
+            graph_dir,
+            &counts.held,
+            target.documents.iter().map(|doc| doc.document_id.clone()).collect(),
+            None,
+        )?;
+    }
     // Do NOT discard the rebuild error: a rollback whose projection rebuild
     // failed left the graph's RDF at the aborted-restore's content, not the
     // backup's — the caller must learn the rollback did not fully succeed.
@@ -788,6 +1003,61 @@ mod tests {
     use crate::crdt_queue::{enqueue_crdt_operation, EnqueueCrdtOperationInput};
     use crate::graph_service::{create_graph_service, CreateGraphInput};
 
+    /// A whole restore, with the workspace open as it is in the running app.
+    /// The restore point holds a memory archive, whose read-only page is
+    /// rebuilt after the restore; that rebuild writes a row into the
+    /// workspace. It must write into the restored workspace, not into the
+    /// one that was open before, or what was made after the point comes back.
+    #[test]
+    fn rebuilding_geist_pages_after_a_restore_does_not_bring_back_the_old_workspace() {
+        use crate::crdt_engine::rooms::RoomRegistry;
+        let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap_or_else(|p| p.into_inner());
+        let previous = std::env::var_os("GARDEN_PROFILE_DIR");
+        let profile = tempfile::tempdir().unwrap();
+        std::env::set_var("GARDEN_PROFILE_DIR", profile.path());
+        let result = std::panic::catch_unwind(|| {
+            let app = crate::tauri_runtime::build_mock_app_for_tests(true);
+            let graph = "restore-geist";
+            create_graph_service(&app, CreateGraphInput {
+                title: "Geist".into(), graph_id: Some(graph.into()), description: None, operation_id: None,
+            }).unwrap();
+            let folder = |id: &str| {
+                crate::app_runtime::async_runtime::block_on(enqueue_crdt_operation(app.clone(), EnqueueCrdtOperationInput {
+                    kind: "workspace.createFolder".into(), graph_id: graph.into(), document_id: None,
+                    payload: json!({"folderId": id, "title": id}),
+                })).unwrap();
+            };
+            folder("before");
+            for content in ["The first memory.", "The second memory."] {
+                crate::app_runtime::async_runtime::block_on(crate::geist_memory_service::mcp_local_remember(
+                    app.clone(), &json!({"graphId": graph, "content": content}), None,
+                )).unwrap();
+            }
+            crate::geist_memory_service::mcp_local_archive_memories(app.clone(), &json!({"graphId": graph, "keep": 1})).unwrap();
+            let point = capture_restore_point(&app, graph, RestorePointTrigger::Manual, None).unwrap();
+            let point_id = point["restorePointId"].as_str().unwrap().to_string();
+            // After the point: a folder, with the workspace still open.
+            folder("after");
+            let dir = existing_graph_dir(&app, graph).unwrap();
+            let registry = app.state::<RoomRegistry>();
+            assert!(crate::app_runtime::async_runtime::block_on(registry.peek(&format!("workspace:{graph}"))).is_some(), "the workspace is open");
+
+            let jobs = Arc::new(LocalJobRegistry::new(profile.path().join("restore-jobs")).unwrap());
+            let job = jobs.insert_queued(RESTORE_JOB_TYPE, Some(graph.into()), json!({"graphId": graph})).unwrap();
+            crate::app_runtime::async_runtime::block_on(run_restore(&app, jobs.clone(), graph, &point_id, &job.job_id)).unwrap();
+
+            let workspace = crate::workspace_record_store::read_workspace_record(&dir, graph).unwrap();
+            let folders = workspace.snapshot.as_ref().and_then(|s| s.get("folders")).map(|f| f.to_string()).unwrap_or_default();
+            assert!(folders.contains("before"), "{folders}");
+            assert!(!folders.contains("after"), "a folder made after the point came back: {folders}");
+            let record = jobs.get(&job.job_id).unwrap().unwrap();
+            let outcome = serde_json::to_string(&restore_operation_json(&record)).unwrap();
+            assert!(outcome.contains("geistStoresRestored"), "{outcome}");
+        });
+        match previous { Some(v) => std::env::set_var("GARDEN_PROFILE_DIR", v), None => std::env::remove_var("GARDEN_PROFILE_DIR") }
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    }
+
     #[test]
     fn receipt_history_survives_real_restore_and_old_rooms_are_evicted() {
         use crate::vault_adoption::{apply_once, Claim};
@@ -899,6 +1169,8 @@ mod tests {
             },
             documents: Vec::new(),
             metadata: Default::default(),
+            geist: None,
+            archive: None,
         };
         let snapshot = json!({"documents": [{"id": "ordinary", "title": "Legacy"}]});
         for bytes in [b"opaque-legacy-workspace".as_slice(), b"".as_slice()] {
@@ -1385,14 +1657,21 @@ mod tests {
             ))
             .expect("document.write drains through the real engine");
 
-            let summary = capture_restore_point(&app, graph_id, RestorePointTrigger::Manual, None)
-                .expect("capture restore point");
+            // A restore point of the older shape, which this failure is about.
+            let summary = crate::time_travel_service::capture_bundle_point_for_test(
+                &app,
+                graph_id,
+                RestorePointTrigger::Manual,
+                None,
+            )
+            .expect("capture restore point");
             let restore_point_id = summary["restorePointId"]
                 .as_str()
                 .expect("restore point id")
                 .to_string();
 
             let manifest = read_manifest(&graph_dir, &restore_point_id).expect("manifest");
+            assert!(manifest.archive.is_none());
             let doc_ref = manifest
                 .documents
                 .iter()
@@ -1425,3 +1704,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "time_travel_archive_restore_tests.rs"]
+mod archive_restore_tests;

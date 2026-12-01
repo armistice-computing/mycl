@@ -1291,6 +1291,131 @@ pub(crate) fn comments_for_read_from_ydoc_base64(
     decode_ydoc_comments(encoded)
 }
 
+/// The comments of a document read straight from its saved CRDT state file,
+/// without opening the document. A file that does not name a "comments" root
+/// is not decoded. For picking the documents whose comments may hold a match.
+pub(crate) fn comments_from_ydoc_state_file(path: &std::path::Path) -> Result<Map<String, Value>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    const ROOT: &[u8] = b"\x08comments";
+    if !bytes.windows(ROOT.len()).any(|window| window == ROOT) {
+        return Ok(Map::new());
+    }
+    let update = Update::decode_v1(&bytes)
+        .map_err(|error| format!("decode {}: {error}", path.display()))?;
+    let doc = Doc::new();
+    {
+        let mut txn = doc.transact_mut();
+        txn.apply_update(update)
+            .map_err(|error| format!("apply {}: {error}", path.display()))?;
+    }
+    let txn = doc.transact();
+    Ok(comments_in_doc(&txn))
+}
+
+/// Every readable comment of a document, by id.
+pub(crate) fn comments_in_doc<T: ReadTxn>(txn: &T) -> Map<String, Value> {
+    let mut found = Map::new();
+    if let Some(comments) = txn.get_map("comments") {
+        for (id, value) in comments.iter(txn) {
+            if let Out::Any(comment) = value {
+                found.insert(id.to_string(), any_json(&comment));
+            }
+        }
+    }
+    found
+}
+
+/// The two places a comment holds words: what was said, and the words it
+/// was said about (a copy taken when the comment was written).
+const COMMENT_TEXT_FIELDS: [&str; 2] = ["text", "quotedText"];
+
+/// The companion document of a PDF's annotations (the frontend names it
+/// `pdf-ann-{artifactId}`). Each block of it is a passage quoted from the
+/// file, and a note on a passage is a comment on that block.
+pub(crate) fn quotes_a_file(document_id: &str) -> bool {
+    document_id.starts_with("pdf-ann-")
+}
+
+/// The fields of a comment a replace may change in this document. In the
+/// companion document of a PDF, only what the person wrote: the words the
+/// comment is about are the file's own words, and the file does not change.
+pub(crate) fn replaceable_comment_fields(document_id: &str) -> &'static [&'static str] {
+    if quotes_a_file(document_id) {
+        &COMMENT_TEXT_FIELDS[..1]
+    } else {
+        &COMMENT_TEXT_FIELDS
+    }
+}
+
+/// The matches in one comment, field by field. Empty when it holds none.
+pub(crate) fn comment_text_matches(
+    comment: &Value,
+    fields: &[&str],
+    spec: &crate::find_replace_text::FindSpec,
+    replacement: Option<&str>,
+) -> Vec<Value> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            let found = spec.matches(comment.get(*field)?.as_str()?, replacement);
+            (!found.is_empty()).then(|| json!({ "field": field, "matches": found }))
+        })
+        .collect()
+}
+
+/// Replace text in a document's comments: all of them, or those in `only`.
+/// A changed comment keeps its author and its dates and gains `editedAt`
+/// and, when known, `editedBy`. Returns the changed comments with a count.
+pub(crate) fn replace_in_comments(
+    txn: &mut TransactionMut<'_>,
+    fields: &[&str],
+    spec: &crate::find_replace_text::FindSpec,
+    replacement: &str,
+    only: Option<&std::collections::BTreeSet<String>>,
+    edited_by: Option<&str>,
+    now: f64,
+) -> Vec<Value> {
+    let Some(comments_map) = txn.get_map("comments") else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for (id, comment) in comments_in_doc(&*txn) {
+        if only.is_some_and(|only| !only.contains(&id)) {
+            continue;
+        }
+        let Some(mut data) = comment.as_object().cloned() else {
+            continue;
+        };
+        let mut replaced = 0usize;
+        for field in fields.iter().copied() {
+            let Some(text) = data.get(field).and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            let count = spec.matches(&text, None).len();
+            if count == 0 {
+                continue;
+            }
+            data.insert(field.to_string(), json!(spec.replace_all(&text, replacement)));
+            replaced += count;
+        }
+        if replaced == 0 {
+            continue;
+        }
+        data.insert("editedAt".to_string(), json_number(now));
+        data.insert("updatedAt".to_string(), json_number(now));
+        if let Some(edited_by) = edited_by {
+            data.insert("editedBy".to_string(), json!(edited_by));
+        }
+        comments_map.insert(txn, id.as_str(), builder::json_to_any(&Value::Object(data)));
+        changed.push(json!({ "commentId": id, "replaced": replaced }));
+    }
+    changed
+}
+
 fn decode_ydoc_comments(encoded: &str) -> Result<(Map<String, Value>, Vec<String>), String> {
     if encoded.is_empty() {
         return Ok((Map::new(), Vec::new()));

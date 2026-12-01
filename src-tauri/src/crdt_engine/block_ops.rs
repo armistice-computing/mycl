@@ -56,6 +56,7 @@ pub(crate) async fn apply_classified(
         "block.insert" => block_insert(app, operation).await,
         "block.update" => block_update(app, operation).await,
         "block.editText" => block_edit_text(app, operation).await,
+        "block.replaceText" => block_replace_text(app, operation).await,
         "block.delete" => block_delete(app, operation).await,
         other => Err(ApplyOperationError::terminal(format!(
             "unsupported block operation: {other}"
@@ -813,6 +814,39 @@ pub(crate) fn xml_text_content<T: ReadTxn>(txn: &T, text: &XmlTextRef) -> String
 /// N blocks costs one fragment walk, not N. Preview copying stops once the head
 /// is full. Yrs still computes the leaf's diff; that underlying cost is not
 /// bounded by this iterator.
+/// The text of a TipTap JSON block, in document order: what
+/// [`BoundedElementChars`] reads from the stored element.
+fn json_block_text(node: &Value) -> String {
+    fn walk(node: &Value, out: &mut String) {
+        if let Some(text) = node.get("text").and_then(Value::as_str) {
+            out.push_str(text);
+        }
+        if let Some(children) = node.get("content").and_then(Value::as_array) {
+            for child in children {
+                walk(child, out);
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(node, &mut out);
+    out
+}
+
+/// The first block id that a list of blocks to insert names more than once,
+/// at any depth.
+fn block_id_named_twice(blocks: &[Value]) -> Option<String> {
+    fn walk(node: &Value, seen: &mut std::collections::HashSet<String>) -> Option<String> {
+        if let Some(id) = read_block_id_from_json(node) {
+            if !seen.insert(id.clone()) {
+                return Some(id);
+            }
+        }
+        node.get("content").and_then(Value::as_array)?.iter().find_map(|child| walk(child, seen))
+    }
+    let mut seen = std::collections::HashSet::new();
+    blocks.iter().find_map(|block| walk(block, &mut seen))
+}
+
 pub(crate) fn block_preview_from_element<T: ReadTxn>(
     txn: &T,
     element: &XmlElementRef,
@@ -1566,6 +1600,13 @@ async fn block_insert(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperat
             "block.insert: no parsable blocks in payload",
         ));
     }
+    // Two blocks under one id would both be stored, and the second could
+    // never be reached by its id.
+    if let Some(id) = block_id_named_twice(&blocks) {
+        return Err(ApplyOperationError::terminal(format!(
+            "block.insert: block id {id} is named more than once in this insert; nothing was inserted. Give each block its own id, or leave the ids out"
+        )));
+    }
     let ref_block_id = js_string_value(coalesce(
         &payload,
         &["blockId", "block_id", "afterBlockId", "after_block_id"],
@@ -1601,20 +1642,34 @@ async fn block_insert(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperat
             let insert_at = resolve_insert_index(located, position_before, index_hint, block_count);
 
             // Structural pre-check: a payload block whose data-block-id is
-            // already in the fragment counts as already applied (guards
-            // "different operationId, same payload blockId").
+            // already in the fragment, with the same text, counts as already
+            // applied (guards "different operationId, same payload blockId").
+            // The same id holding other text is refused, naming the id: to
+            // drop it, as this did until 2026-11-30, lost the caller's text
+            // without a word; to insert it under a fresh id would repeat the
+            // text on every such retry. (Upstream gardend 24701eb.)
             let mut existing_block_ids: Vec<String> = Vec::new();
             let mut new_blocks: Vec<Value> = Vec::new();
             // Some(id) = existing decision, None = new block (payload order).
             let mut decisions: Vec<Option<String>> = Vec::new();
             for block in &blocks {
                 match read_block_id_from_json(block) {
-                    Some(candidate)
-                        if find_block_in_fragment(txn, &fragment, &candidate).is_some() =>
-                    {
-                        decisions.push(Some(candidate.clone()));
-                        existing_block_ids.push(candidate);
-                    }
+                    Some(candidate) => match find_block_in_fragment(txn, &fragment, &candidate) {
+                        Some((element, _)) => {
+                            let held: String = BoundedElementChars::new(txn, &element).collect();
+                            if held != json_block_text(block) {
+                                return Err(format!(
+                                    "block.insert: block id {candidate} is already in this document with other text; nothing was inserted. Insert the block without an id (or with a new one), or change the block that is there with update_blocks or edit_block_text"
+                                ));
+                            }
+                            decisions.push(Some(candidate.clone()));
+                            existing_block_ids.push(candidate);
+                        }
+                        None => {
+                            decisions.push(None);
+                            new_blocks.push(block.clone());
+                        }
+                    },
                     _ => {
                         decisions.push(None);
                         new_blocks.push(block.clone());
@@ -1777,6 +1832,363 @@ async fn block_edit_text(
                 &operation_id,
                 LedgerWriteFields {
                     op: "block.editText",
+                    completed_at: &enqueue_timestamp,
+                    payload_hash: Some(canonical_payload_hash(&payload_value)),
+                    result: Some(&envelope),
+                },
+            );
+            prune_ledger(txn, epoch_ms_now());
+            Ok(TxnOutcome::Fresh(envelope))
+        })
+        .await?;
+
+    finish_ledger_guarded(app, &ctx, operation, outcome).await
+}
+
+/// Every block of a document that holds text of its own, in document order:
+/// the deepest elements that carry a block id. A paragraph or list item is
+/// one. A table is not: its cells carry the ids, so each cell is one. An
+/// element with a block id and no such element below it is a unit, whatever
+/// inline elements it holds.
+pub(crate) fn text_blocks_in_fragment<T: ReadTxn>(
+    txn: &T,
+    fragment: &XmlFragmentRef,
+) -> Vec<(XmlElementRef, String)> {
+    fn walk<T: ReadTxn>(txn: &T, element: XmlElementRef, out: &mut Vec<(XmlElementRef, String)>) {
+        let before = out.len();
+        for child in element.children(txn) {
+            if let XmlOut::Element(child) = child {
+                walk(txn, child, out);
+            }
+        }
+        if out.len() == before {
+            if let Some(id) = read_block_id_from_element(txn, &element) {
+                out.push((element, id));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for child in fragment.children(txn) {
+        if let XmlOut::Element(element) = child {
+            walk(txn, element, &mut out);
+        }
+    }
+    out
+}
+
+/// The text of a block as the block editor counts it: every text node under
+/// the element, in order.
+pub(crate) fn block_plain_text<T: ReadTxn>(txn: &T, element: &XmlElementRef) -> String {
+    collect_text_segments(txn, element)
+        .iter()
+        .map(|segment| xml_text_content(txn, &segment.text))
+        .collect()
+}
+
+/// The matches in one document, block by block, read from the document's own
+/// CRDT text and changing nothing. This is the text `block.replaceText`
+/// edits, so a position given here is the position the edit will use.
+///
+/// The document's room is opened as an edit would open it, and is left open:
+/// closing it here could strand a client that connected meanwhile.
+pub(crate) async fn preview_replace_text(
+    app: &AppHandle,
+    graph_id: &str,
+    document_id: &str,
+    spec: &crate::find_replace_text::FindSpec,
+    replacement: Option<&str>,
+) -> Result<Vec<(String, Vec<crate::find_replace_text::TextMatch>)>, String> {
+    use yrs::Transact;
+
+    let graph_dir = crate::graph_paths::existing_graph_dir(app, graph_id)?;
+    let state_path = crate::ydoc_paths::checked_document_ydoc_state_path(&graph_dir, document_id)?;
+    let registry = app.state::<super::rooms::RoomRegistry>();
+    let room = registry
+        .get_or_create(&format!("doc:{graph_id}:{document_id}"), state_path)
+        .await?;
+    let spec = spec.clone();
+    let replacement = replacement.map(str::to_string);
+    Ok(room
+        .with_doc(move |doc| {
+            let txn = doc.transact();
+            let Some(fragment) = txn.get_xml_fragment("content") else {
+                return Vec::new();
+            };
+            text_blocks_in_fragment(&txn, &fragment)
+                .into_iter()
+                .filter_map(|(element, block_id)| {
+                    let found = spec.matches(&block_plain_text(&txn, &element), replacement.as_deref());
+                    (!found.is_empty()).then_some((block_id, found))
+                })
+                .collect()
+        })
+        .await)
+}
+
+/// The comments of one document that hold a match, read from the document's
+/// own CRDT state and changing nothing. Each is the comment's id, author,
+/// block and resolved flag, with its matches field by field.
+pub(crate) async fn preview_replace_comments(
+    app: &AppHandle,
+    graph_id: &str,
+    document_id: &str,
+    spec: &crate::find_replace_text::FindSpec,
+    replacement: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    use yrs::Transact;
+
+    let graph_dir = crate::graph_paths::existing_graph_dir(app, graph_id)?;
+    let state_path = crate::ydoc_paths::checked_document_ydoc_state_path(&graph_dir, document_id)?;
+    let registry = app.state::<super::rooms::RoomRegistry>();
+    let room = registry
+        .get_or_create(&format!("doc:{graph_id}:{document_id}"), state_path)
+        .await?;
+    let spec = spec.clone();
+    let replacement = replacement.map(str::to_string);
+    let replaceable = super::document_ops::replaceable_comment_fields(document_id);
+    Ok(room
+        .with_doc(move |doc| {
+            let txn = doc.transact();
+            super::document_ops::comments_in_doc(&txn)
+                .into_iter()
+                .filter_map(|(comment_id, comment)| {
+                    let fields = super::document_ops::comment_text_matches(&comment, replaceable, &spec, replacement.as_deref());
+                    (!fields.is_empty()).then(|| {
+                        json!({
+                            "commentId": comment_id,
+                            "author": comment.get("author").cloned().unwrap_or(Value::Null),
+                            "blockId": comment.get("blockId").cloned().unwrap_or(Value::Null),
+                            "resolved": comment.get("resolved").cloned().unwrap_or(json!(false)),
+                            // Sent back with a chosen comment, so an apply
+                            // can tell that it has changed since.
+                            "text": comment.get("text").cloned().unwrap_or(Value::Null),
+                            "fields": fields,
+                        })
+                    })
+                })
+                .collect()
+        })
+        .await)
+}
+
+/// Replace text in every block of one document, in one transaction, so the
+/// document gets one revision for the whole replace.
+///
+/// Payload: `find`, `replacement`, and the flags `regex`, `caseSensitive`,
+/// `wholeWord`. Optional `matches`: the items chosen from a preview, each
+/// `{ blockId, offset, text }`. With `matches`, only those are replaced, and
+/// every one must still be in the document exactly as the preview showed it;
+/// if one is not, nothing is changed. Without `matches`, every match is
+/// replaced. The matches are computed here, from the same text the edits are
+/// applied to.
+async fn block_replace_text(
+    app: &AppHandle,
+    operation: &CrdtOperation,
+) -> ApplyOperationResult<Value> {
+    let document_id = require_document_id(operation, "block.replaceText")?;
+    let payload = obj(&operation.payload);
+    let find = js_string_value(payload.get("find"))
+        .ok_or_else(|| "block.replaceText: find is required".to_string())?;
+    let replacement = match payload.get("replacement") {
+        Some(Value::String(text)) => text.clone(),
+        _ => {
+            return Err(ApplyOperationError::terminal(
+                "block.replaceText: replacement is required (an empty string deletes the match)",
+            ))
+        }
+    };
+    let flag = |names: &[&str]| coalesce(&payload, names).map(js_truthy).unwrap_or(false);
+    let spec = crate::find_replace_text::FindSpec::new(
+        &find,
+        flag(&["regex"]),
+        flag(&["caseSensitive", "case_sensitive"]),
+        flag(&["wholeWord", "whole_word"]),
+    )
+    .map_err(ApplyOperationError::terminal)?;
+    let selection: Option<Vec<(String, usize, String)>> =
+        payload.get("matches").and_then(Value::as_array).map(|list| {
+            list.iter()
+                .filter_map(|entry| {
+                    let data = obj(entry);
+                    let block_id = js_string_value(coalesce(&data, &["blockId", "block_id"]))?;
+                    let offset = js_finite_number(data.get("offset"))?;
+                    let text = js_string_value(data.get("text"))?;
+                    Some((block_id, offset.max(0.0) as usize, text))
+                })
+                .collect()
+        });
+    // Comments: off unless asked. `commentIds` narrows it to those comments.
+    // Which of a comment's words may change depends on the document: in the
+    // companion document of a PDF, only the person's note.
+    let replaceable_fields = super::document_ops::replaceable_comment_fields(&document_id);
+    let include_comments = flag(&["comments", "includeComments", "include_comments"]);
+    let comment_ids: Option<std::collections::BTreeSet<String>> =
+        coalesce(&payload, &["commentIds", "comment_ids"])
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(|id| js_string_value(Some(id))).collect());
+    // What chosen comments said when they were previewed, by comment id.
+    let comment_texts: Vec<(String, String)> = coalesce(&payload, &["commentTexts", "comment_texts"])
+        .and_then(Value::as_object)
+        .map(|texts| {
+            texts
+                .iter()
+                .filter_map(|(id, text)| Some((id.clone(), text.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let edited_by = js_string_value(coalesce(&payload, &["editedBy", "edited_by"]));
+    let edited_at = js_finite_number(coalesce(&payload, &["updatedAt", "updated_at"]))
+        .unwrap_or_else(epoch_ms_now);
+    if let (Some(chosen), Some(listed)) = (
+        selection.as_ref(),
+        payload.get("matches").and_then(Value::as_array),
+    ) {
+        if chosen.len() != listed.len() {
+            return Err(ApplyOperationError::terminal(
+                "block.replaceText: every item of matches needs blockId, offset and text",
+            ));
+        }
+    }
+
+    let ctx = document_context(app, operation, &document_id).await?;
+    // The revision check here is exact. The shared guard also lets through a
+    // record one revision newer than expected, which is how it tolerates a
+    // replayed operation; for a replace that would let through a document
+    // edited once since its preview. A replay is recognised by the ledger
+    // below, before this verdict is used.
+    let revision_conflict = {
+        let expected = crate::document_chronicle::payload_expected_revision(&operation.payload)
+            .map_err(ApplyOperationError::terminal)?;
+        let forced = crate::document_chronicle::payload_force(&operation.payload);
+        match expected {
+            Some(expected) if !forced => {
+                let manifest = crate::document_paths::document_dir(&ctx.graph_dir, &ctx.document_id)?
+                    .join("document.json");
+                let current = if manifest.is_file() {
+                    crate::document_record_store::read_document_record_cold(&ctx.graph_dir, &manifest)?
+                        .revision
+                } else {
+                    0
+                };
+                (current != expected).then(|| {
+                    format!(
+                        "revision conflict: expected {expected}, actual {current}; the document changed since the preview, so nothing was changed. Run the preview again."
+                    )
+                })
+            }
+            _ => None,
+        }
+    };
+    let operation_id = operation.operation_id.clone();
+    let enqueue_timestamp = operation.enqueue_timestamp.clone();
+    let payload_value = Value::Object(payload);
+
+    let outcome = ctx
+        .room
+        .update_doc(move |_doc, txn| {
+            // Offset-based edits are not idempotent; the ledger is the guard.
+            if let Some(hit) = read_ledger_entry(txn, &operation_id) {
+                warn_on_hash_mismatch("block.replaceText", &operation_id, &hit, &payload_value);
+                return Ok(TxnOutcome::Replayed(hit.result));
+            }
+            if let Some(conflict) = revision_conflict {
+                return Err(conflict);
+            }
+
+            // Plan from the document as it is now, before any change.
+            let fragment = content_fragment(txn);
+            let mut not_found = selection.clone();
+            let mut plan = Vec::new();
+            for (element, block_id) in text_blocks_in_fragment(txn, &fragment) {
+                let text = block_plain_text(txn, &element);
+                let mut found = spec.matches(&text, Some(&replacement));
+                if let Some(chosen) = not_found.as_mut() {
+                    found.retain(|candidate| {
+                        let position = chosen.iter().position(|(id, offset, text)| {
+                            id == &block_id && *offset == candidate.offset && text == &candidate.text
+                        });
+                        match position {
+                            Some(position) => {
+                                chosen.swap_remove(position);
+                                true
+                            }
+                            None => false,
+                        }
+                    });
+                }
+                if !found.is_empty() {
+                    plan.push((element, block_id, found));
+                }
+            }
+            if let Some(left) = not_found.as_ref().filter(|left| !left.is_empty()) {
+                return Err(format!(
+                    "block.replaceText: {} of the chosen matches are no longer in the document as the preview showed them; nothing was changed. Run the preview again.",
+                    left.len()
+                ));
+            }
+            // A chosen comment must still say what the preview showed.
+            if include_comments && !comment_texts.is_empty() {
+                let current = super::document_ops::comments_in_doc(&*txn);
+                let stale = comment_texts
+                    .iter()
+                    .filter(|(id, text)| {
+                        current.get(id).and_then(|comment| comment.get("text")).and_then(Value::as_str)
+                            != Some(text.as_str())
+                    })
+                    .count();
+                if stale > 0 {
+                    return Err(format!(
+                        "block.replaceText: {stale} of the chosen comments no longer say what the preview showed; nothing was changed. Run the preview again."
+                    ));
+                }
+            }
+            // Comments are changed first when they are all there is to
+            // change, so "no match" is said before anything is written.
+            let comment_changes = if include_comments {
+                super::document_ops::replace_in_comments(
+                    txn,
+                    replaceable_fields,
+                    &spec,
+                    &replacement,
+                    comment_ids.as_ref(),
+                    edited_by.as_deref(),
+                    edited_at,
+                )
+            } else {
+                Vec::new()
+            };
+            if plan.is_empty() && comment_changes.is_empty() {
+                return Err(
+                    "block.replaceText: the document holds no match; nothing was changed".to_string(),
+                );
+            }
+
+            let mut replaced = 0usize;
+            let mut blocks = Vec::with_capacity(plan.len());
+            for (element, block_id, found) in &plan {
+                let operations = text_edit_ops_from_payload(Some(
+                    &crate::find_replace_text::edit_operations(found),
+                ));
+                edit_block_text(txn, element, &operations)?;
+                replaced += found.len();
+                blocks.push(json!({ "blockId": block_id, "replaced": found.len() }));
+            }
+
+            let comments_replaced: u64 = comment_changes
+                .iter()
+                .filter_map(|change| change["replaced"].as_u64())
+                .sum();
+            let envelope = json!({
+                "replaced": replaced,
+                "blocks": blocks,
+                "commentsReplaced": comments_replaced,
+                "comments": comment_changes,
+            });
+            write_ledger_entry(
+                txn,
+                &operation_id,
+                LedgerWriteFields {
+                    op: "block.replaceText",
                     completed_at: &enqueue_timestamp,
                     payload_hash: Some(canonical_payload_hash(&payload_value)),
                     result: Some(&envelope),

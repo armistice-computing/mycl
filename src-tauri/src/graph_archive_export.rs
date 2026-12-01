@@ -93,6 +93,7 @@ pub(crate) fn build_graph_archive(
         },
     )
     .map_err(|error| format!("dump graph RDF for export: {error}"))?;
+    let rdf_for_export = without_machine_path_quads(&rdf.data);
 
     let manifest = serde_json::json!({
         "version": 1,
@@ -121,10 +122,89 @@ pub(crate) fn build_graph_archive(
         timestamp().replace([':', '.'], "-")
     );
     let archive_path = exports.join(&archive_file);
-    let file = File::create(&archive_path).map_err(|error| {
+    let counts = write_graph_archive(
+        &graph_dir,
+        graph_id,
+        &archive_path,
+        &manifest,
+        Some(rdf_for_export.as_bytes()),
+        include_artifacts,
+        &mut warnings,
+    )?;
+
+    Ok(GraphArchiveExportResult {
+        archive_file,
+        archive_path: display_path(&archive_path),
+        archive_size_bytes: counts.archive_size_bytes,
+        document_count: counts.document_count,
+        chronicle_count: counts.chronicle_count,
+        artifact_file_count: counts.artifact_file_count,
+        geist_file_count: counts.geist_file_count,
+        includes_artifacts: include_artifacts,
+        warnings,
+    })
+}
+
+/// The folders of a graph that hold the Geist stores. This is the one list:
+/// export writes these, import accepts these, and a restore point (which is
+/// an archive) holds and puts back these. A store added to a graph is added
+/// here, and is then in backups, restore points and imports together.
+pub(crate) const GEIST_ROOTS: [&str; 4] = ["memory", "narrative", "values", "diary"];
+
+/// A person's choices about dreaming: the settings, and which documents stay
+/// out of the graph's dreams. Until 2026-11-27 they were in no copy of a
+/// graph at all. They travel in an export, an import and a duplicate.
+///
+/// Two things about them (review, 2026-11-27):
+/// - `settings.json` also holds `nightly`, the consent for THIS graph to be
+///   dreamed on unattended. Consent does not pass to another graph: an
+///   import and a duplicate switch it off in the copy
+///   (`dreaming::graph_settings::withhold_nightly_consent`).
+/// - A restore point does not put these files back. Going back in time
+///   would otherwise switch consent on again, or let a document excluded
+///   since then be dreamed on. They stay as the person last left them.
+///
+/// Not here on purpose: `schedule.json` (a log of the last run, not a
+/// choice) and the dreamer's own state, rebuilt every night.
+pub(crate) const DREAM_CHOICE_FILES: [&str; 2] =
+    ["dreaming/settings.json", "dreaming/exclusions.json"];
+
+/// The folders whose `{id}/original/*` files travel in an archive.
+pub(crate) const ORIGINAL_ROOTS: [&str; 3] = ["artifacts", "images", "documents"];
+
+pub(crate) struct ArchiveCounts {
+    pub(crate) archive_size_bytes: u64,
+    pub(crate) document_count: usize,
+    pub(crate) chronicle_count: usize,
+    pub(crate) artifact_file_count: usize,
+    pub(crate) geist_file_count: usize,
+}
+
+/// Write a graph archive to `archive_path` from the files of `graph_dir`.
+/// Reads saved files only: the caller flushes open documents first if it
+/// wants their newest state. `rdf` is the n-quads dump; an export passes it,
+/// a restore point passes `None` (the RDF copy is rebuilt from the documents
+/// after a restore).
+pub(crate) fn write_graph_archive(
+    graph_dir: &Path,
+    graph_id: &str,
+    archive_path: &Path,
+    manifest: &serde_json::Value,
+    rdf: Option<&[u8]>,
+    include_artifacts: bool,
+    warnings: &mut Vec<String>,
+) -> Result<ArchiveCounts, String> {
+    if let Some(parent) = archive_path.parent() {
+        create_dir_all(parent)?;
+    }
+    // An archive with an RDF dump is an export: it is made to be given to
+    // someone else. A restore point (no dump) stays on this computer, and its
+    // restore reads the manifests as they are.
+    let leaves_this_computer = rdf.is_some();
+    let file = File::create(archive_path).map_err(|error| {
         format!(
-            "create export archive {}: {error}",
-            display_path(&archive_path)
+            "create graph archive {}: {error}",
+            display_path(archive_path)
         )
     })?;
     let encoder = GzEncoder::new(file, Compression::default());
@@ -133,15 +213,26 @@ pub(crate) fn build_graph_archive(
     append_bytes(
         &mut tar,
         "manifest.json",
-        serde_json::to_string_pretty(&manifest)
+        serde_json::to_string_pretty(manifest)
             .map_err(|error| format!("serialize export manifest: {error}"))?
             .as_bytes(),
     )?;
-    append_bytes(&mut tar, "rdf/graph.nq", rdf.data.as_bytes())?;
+    if let Some(rdf) = rdf {
+        append_bytes(&mut tar, "rdf/graph.nq", rdf)?;
+    }
 
-    let workspace_state = workspace_ydoc_state_path(&graph_dir);
+    let workspace_state = workspace_ydoc_state_path(graph_dir);
     if workspace_state.is_file() {
         let bytes = read_bytes(&workspace_state).map_err(|error| error.to_string())?;
+        let bytes = if leaves_this_computer {
+            // The record of a referenced file names its place on this
+            // computer. A failure here stops the export: an archive that may
+            // hold the path must not be made.
+            crate::crdt_engine::import_archive_ops::workspace_state_without_references(&bytes)
+                .map_err(|error| format!("prepare the workspace for export: {error}"))?
+        } else {
+            bytes
+        };
         append_bytes(&mut tar, "crdt/workspace.yjs", &bytes)?;
     } else {
         warnings.push("graph has no workspace Y.Doc state file".to_string());
@@ -184,7 +275,7 @@ pub(crate) fn build_graph_archive(
     // same birthday. Records are read cold (no Y.Doc hydration).
     let mut chronicle_count = 0usize;
     if !exported_document_ids.is_empty() {
-        match crate::document_record_store::read_graph_documents_cold(&graph_dir) {
+        match crate::document_record_store::read_graph_documents_cold(graph_dir) {
             Ok(records) => {
                 for record in records {
                     if !exported_document_ids.contains(&record.document_id) {
@@ -207,17 +298,19 @@ pub(crate) fn build_graph_archive(
 
     let mut artifact_file_count = 0usize;
     if include_artifacts {
-        for root in ["artifacts", "images", "documents"] {
+        for root in ORIGINAL_ROOTS {
             artifact_file_count +=
-                append_original_trees(&mut tar, &graph_dir, root, &mut warnings)?;
+                append_original_trees(&mut tar, graph_dir, root, leaves_this_computer, warnings)?;
         }
+        artifact_file_count +=
+            append_artifact_revisions(&mut tar, graph_dir, leaves_this_computer, warnings)?;
         // The regions side store (what each artifact wire's region said)
         // travels with the artifacts, except the text of regions on
         // referenced files: that is text from outside the house and stays
         // out of the archive (angel review). The import drops the files of
         // wires it drops.
         let referenced: std::collections::HashSet<String> =
-            crate::document_service::read_workspace_record(&graph_dir, graph_id)
+            crate::document_service::read_workspace_record(graph_dir, graph_id)
                 .ok()
                 .and_then(|workspace| workspace.snapshot)
                 .as_ref()
@@ -228,7 +321,7 @@ pub(crate) fn build_graph_archive(
                 .filter(|record| crate::artifact_reference::record_is_referenced(record))
                 .filter_map(|record| crate::json_utils::json_string(record.get("id")))
                 .collect();
-        for (path, bytes) in crate::artifact_regions::export_entries(&graph_dir, &referenced) {
+        for (path, bytes) in crate::artifact_regions::export_entries(graph_dir, &referenced) {
             append_bytes(&mut tar, &path, &bytes)?;
             artifact_file_count += 1;
         }
@@ -240,8 +333,35 @@ pub(crate) fn build_graph_archive(
     // importer deliberately filters — without these files an imported graph
     // would answer SPARQL about memories while recall()/music() read empty.)
     let mut geist_file_count = 0usize;
-    for geist_root in ["memory", "narrative", "values"] {
-        geist_file_count += append_tree(&mut tar, &graph_dir, geist_root, &mut warnings)?;
+    // `diary` was missing until 2026-11-27: an export, which is the backup,
+    // dropped every agent's Diary without a word.
+    {
+        // The Geist stores are several files that change together (the
+        // memory queue and its archives). Hold their lock while they are
+        // read, so the archive does not hold half of a change.
+        // Ratings have their own lock and do not take the graph's lease.
+        // The order (ratings, then the rest) is the order import takes them.
+        let _values = crate::salience_value_store::value_mutation_guard().ok();
+        let _guard = crate::legacy_geist_import::mutation_guard().ok();
+        for geist_root in GEIST_ROOTS {
+            geist_file_count += append_tree(&mut tar, graph_dir, geist_root, warnings)?;
+        }
+        for relative in DREAM_CHOICE_FILES {
+            let path = graph_dir.join(relative);
+            if !path.is_file() {
+                continue;
+            }
+            match read_bytes(&path) {
+                Ok(bytes) => {
+                    append_bytes(&mut tar, relative, &bytes)?;
+                    geist_file_count += 1;
+                }
+                Err(error) => warnings.push(format!(
+                    "skipped unreadable export file {}: {error}",
+                    display_path(&path)
+                )),
+            }
+        }
     }
 
     append_bytes(&mut tar, "README.md", ARCHIVE_README.as_bytes())?;
@@ -252,20 +372,16 @@ pub(crate) fn build_graph_archive(
     encoder
         .finish()
         .map_err(|error| format!("finalize export gzip stream: {error}"))?;
-    let archive_size_bytes = std::fs::metadata(&archive_path)
-        .map_err(|error| format!("stat export archive: {error}"))?
+    let archive_size_bytes = std::fs::metadata(archive_path)
+        .map_err(|error| format!("stat graph archive: {error}"))?
         .len();
 
-    Ok(GraphArchiveExportResult {
-        archive_file,
-        archive_path: display_path(&archive_path),
+    Ok(ArchiveCounts {
         archive_size_bytes,
         document_count,
         chronicle_count,
         artifact_file_count,
         geist_file_count,
-        includes_artifacts: include_artifacts,
-        warnings,
     })
 }
 
@@ -293,12 +409,18 @@ piece is also readable on its own:
   and metadata as queryable triples. Human-skimmable in any text editor;
   loadable into any RDF store.
 - artifacts/{id}/original/* — uploaded artifact files (PDFs etc.), verbatim.
+- artifacts/{id}/revisions/ — earlier versions of an artifact file that was
+  saved more than once: index.json, and a folder for each version.
 - artifact-regions/{wireId}.json — what an artifact wire's region said when it was made.
 - images/{id}/original/* — uploaded images, verbatim.
 - documents/{id}/original/* — source files behind imported documents.
 - memory/ — agent memory queue and its archives (Geist authority, JSON).
 - narrative/{observer}/ — each agent's Song (Geist authority, JSON).
 - values/ — block valuations per observer (Geist authority, JSON).
+- diary/{agent}.json — each agent's Diary (Geist authority, JSON).
+- dreaming/settings.json, exclusions.json — the dream settings and which
+  documents stay out of the graph's dreams. An import switches nightly
+  dreaming off in the new graph: that consent is given per graph.
 
 Notes:
 - Derived state (RDF projection graphs, semantic search index) is NOT
@@ -381,10 +503,45 @@ fn append_tree<W: Write>(
 /// re-extracts it. Only `original/` subtrees are included: Y.Doc state,
 /// history, and index files under the same entity dirs travel through their
 /// own channels (crdt/, rdf/) or deliberately not at all (history).
+/// Leaves out of an RDF dump (N-Quads, a statement on each line) the
+/// statements that say where on this computer a graph or a document is kept.
+/// The path holds the person's account name, and an export is made to be
+/// given away. The import writes its own. (Found in the survey of upstream
+/// gardend, 2026-11-30; its export does the same.)
+fn without_machine_path_quads(n_quads: &str) -> String {
+    let predicates = [
+        format!("> <{}localPath> ", crate::runtime_config::MNEMO_NS),
+        format!("> <{}ydocStatePath> ", crate::runtime_config::MNEMO_NS),
+    ];
+    let mut kept = String::with_capacity(n_quads.len());
+    for line in n_quads.split_inclusive('\n') {
+        if predicates.iter().any(|predicate| line.contains(predicate.as_str())) {
+            continue;
+        }
+        kept.push_str(line);
+    }
+    kept
+}
+
+/// The manifest of a stored file names the file's place on this computer
+/// (`localPath`). In an export that place is emptied; the import writes the
+/// new one (`rewrite_original_manifests_under`).
+fn manifest_without_machine_path(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(serde_json::Value::Object(mut manifest)) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return bytes;
+    };
+    if !manifest.contains_key("localPath") {
+        return bytes;
+    }
+    manifest.insert("localPath".to_string(), serde_json::Value::String(String::new()));
+    serde_json::to_vec_pretty(&serde_json::Value::Object(manifest)).unwrap_or(bytes)
+}
+
 fn append_original_trees<W: Write>(
     tar: &mut tar::Builder<W>,
     graph_dir: &Path,
     root: &str,
+    leaves_this_computer: bool,
     warnings: &mut Vec<String>,
 ) -> Result<usize, String> {
     let root_dir = graph_dir.join(root);
@@ -418,6 +575,11 @@ fn append_original_trees<W: Write>(
             };
             match read_bytes(&file_path) {
                 Ok(bytes) => {
+                    let bytes = if leaves_this_computer && filename == "manifest.json" {
+                        manifest_without_machine_path(bytes)
+                    } else {
+                        bytes
+                    };
                     append_bytes(
                         tar,
                         &format!("{root}/{entity_id}/original/{filename}"),
@@ -428,6 +590,81 @@ fn append_original_trees<W: Write>(
                 Err(error) => warnings.push(format!(
                     "skipped unreadable original {}: {error}",
                     display_path(&file_path)
+                )),
+            }
+        }
+    }
+    Ok(appended)
+}
+
+/// The earlier versions of artifact files (`artifact_revisions`): for each
+/// artifact, `revisions/index.json` and, in a folder for each version, its
+/// manifest and its bytes. Until 2026-11-28 no archive held them, so a
+/// backup or a restore point kept only the newest version of a file that
+/// had been saved more than once. Paths are the ones
+/// `artifact_revision_entry_path_is_valid` accepts.
+fn append_artifact_revisions<W: Write>(
+    tar: &mut tar::Builder<W>,
+    graph_dir: &Path,
+    leaves_this_computer: bool,
+    warnings: &mut Vec<String>,
+) -> Result<usize, String> {
+    let root_dir = graph_dir.join("artifacts");
+    if !root_dir.is_dir() {
+        return Ok(0);
+    }
+    let dirs_in = |dir: &Path| -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|entries| entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect())
+            .unwrap_or_default();
+        dirs.retain(|path| {
+            std::fs::symlink_metadata(path).map(|meta| meta.is_dir()).unwrap_or(false)
+        });
+        dirs.sort();
+        dirs
+    };
+    let files_in = |dir: &Path| -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|entries| entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect())
+            .unwrap_or_default();
+        files.retain(|path| {
+            std::fs::symlink_metadata(path).map(|meta| meta.is_file()).unwrap_or(false)
+        });
+        files.sort();
+        files
+    };
+    let mut appended = 0usize;
+    for artifact_dir in dirs_in(&root_dir) {
+        let revisions = artifact_dir.join("revisions");
+        if !revisions.is_dir() {
+            continue;
+        }
+        let mut files = files_in(&revisions);
+        for revision_dir in dirs_in(&revisions) {
+            files.extend(files_in(&revision_dir));
+        }
+        for file in files {
+            let Some(relative) = file.strip_prefix(graph_dir).ok().and_then(|path| path.to_str()) else {
+                continue;
+            };
+            let relative = relative.replace('\\', "/");
+            if !crate::crdt_engine::import_archive_ops::artifact_revision_entry_path_is_valid(&relative) {
+                warnings.push(format!("skipped an artifact version with a name an archive cannot hold: {relative}"));
+                continue;
+            }
+            match read_bytes(&file) {
+                Ok(bytes) => {
+                    let bytes = if leaves_this_computer && relative.ends_with("/manifest.json") {
+                        manifest_without_machine_path(bytes)
+                    } else {
+                        bytes
+                    };
+                    append_bytes(tar, &relative, &bytes)?;
+                    appended += 1;
+                }
+                Err(error) => warnings.push(format!(
+                    "skipped unreadable export file {}: {error}",
+                    display_path(&file)
                 )),
             }
         }
@@ -673,6 +910,12 @@ mod tests {
             br#"{"block-1":{"importance":5}}"#,
         )
         .expect("seed values");
+        create_dir_all(&src_graph_dir.join("diary")).expect("diary dir");
+        std::fs::write(
+            src_graph_dir.join("diary").join("gamma.json"),
+            br#"{"schemaVersion":1,"graphId":"rt-src","agent":"gamma","nextNumber":1,"entries":[]}"#,
+        )
+        .expect("seed diary");
 
         // Chronicle: the source record's clock + authorship must survive the
         // round trip byte-for-byte (the import instant is not a birthday).
@@ -695,7 +938,7 @@ mod tests {
         );
 
         let built = build_graph_archive(&app, "rt-src", true).expect("build archive");
-        assert!(built.geist_file_count >= 3, "geist authorities exported");
+        assert!(built.geist_file_count >= 4, "geist authorities exported, the Diary among them");
         assert!(built.document_count >= 1, "doc ydoc exported");
         assert_eq!(
             built.chronicle_count, built.document_count,
@@ -709,6 +952,27 @@ mod tests {
         assert!(built.includes_artifacts);
 
         let bytes = std::fs::read(&built.archive_path).expect("read archive");
+
+        // An archive is made to be given to someone else. No file in it may
+        // name a folder of this computer: the path holds the person's
+        // account name.
+        let here = src_graph_dir.parent().expect("graphs folder").to_string_lossy().to_string();
+        let mut naming_this_computer: Vec<String> = Vec::new();
+        let mut unpacked = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        for entry in unpacked.entries().expect("archive entries") {
+            let mut entry = entry.expect("archive entry");
+            let name = entry.path().expect("entry path").to_string_lossy().to_string();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data).expect("read entry");
+            if String::from_utf8_lossy(&data).contains(&here) {
+                naming_this_computer.push(name);
+            }
+        }
+        assert!(
+            naming_this_computer.is_empty(),
+            "these files of the archive name a folder of this computer ({here}): {naming_this_computer:?}"
+        );
+
         let parsed = parse_graph_archive(&bytes).expect("parse own archive");
         assert_eq!(parsed.manifest.source_graph_id, "rt-src");
         assert_eq!(parsed.manifest.source_user_id, "default");
@@ -749,6 +1013,10 @@ mod tests {
                 .any(|(path, _)| path == "narrative/beta/song.json"),
             "song entry present"
         );
+        assert!(
+            parsed.originals.iter().any(|(path, _)| path == "diary/gamma.json"),
+            "diary entry present"
+        );
 
         // Full import through the real executor, same op the route enqueues.
         // The op requires its archive staged in the profile's pending-uploads
@@ -775,6 +1043,10 @@ mod tests {
         .expect("archive import drains through the real CRDT engine");
 
         let dst_graph_dir = existing_graph_dir(&app, "rt-dst").expect("imported graph dir");
+        assert!(
+            dst_graph_dir.join("diary").join("gamma.json").is_file(),
+            "the Diary arrives with an imported graph"
+        );
         let restored_doc_state =
             crate::ydoc_paths::document_ydoc_state_path(&dst_graph_dir, "rt-doc");
         assert!(

@@ -2871,6 +2871,22 @@ async fn apply_lifecycle_operation(
         })
     };
     let queue_result = match action {
+        // A create that is applied a second time is being repaired: an effect
+        // after its write failed, and every later push comes back here. The
+        // document it wrote may have been edited since. Never write the empty
+        // document over it again: that wiped every edit, on every push.
+        // (Upstream gardend e267925.)
+        DocumentLifecycleAction::Create
+            if crate::document_paths::document_dir(
+                &existing_graph_dir(app, graph_id).map_err(AppError::storage)?,
+                document_id,
+            )
+            .map_err(AppError::validation)?
+            .join("document.json")
+            .is_file() =>
+        {
+            json!({ "skipped": "the document is already written; only its identity is published" })
+        }
         DocumentLifecycleAction::Create => enqueue(
             "document.write",
             operation_id.clone(),

@@ -45,7 +45,7 @@ use yrs::{Doc, ReadTxn, Transact, Update};
 /// All archive documents must match. Independent coverage gates apply as well.
 pub(crate) const FIDELITY_READY_PERCENT: f64 = 100.0;
 
-const GEIST_ROOTS: [&str; 3] = ["memory", "narrative", "values"];
+use crate::graph_archive_export::{DREAM_CHOICE_FILES, GEIST_ROOTS};
 const ORIGINAL_ROOTS: [&str; 3] = ["artifacts", "images", "documents"];
 const EXCEPTION_ID_PREVIEW: usize = 25;
 
@@ -469,9 +469,10 @@ fn workspace_evidence(snapshot: &Value, graph_id: &str) -> Value {
 }
 
 fn is_geist_path(path: &str) -> bool {
-    GEIST_ROOTS
-        .iter()
-        .any(|root| path.starts_with(&format!("{root}/")))
+    DREAM_CHOICE_FILES.contains(&path)
+        || GEIST_ROOTS
+            .iter()
+            .any(|root| path.starts_with(&format!("{root}/")))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -697,6 +698,11 @@ fn local_geist(graph_dir: &Path) -> Vec<String> {
         let root_dir = graph_dir.join(root);
         if root_dir.is_dir() {
             walk_relative_files(&root_dir, graph_dir, &mut out);
+        }
+    }
+    for relative in DREAM_CHOICE_FILES {
+        if graph_dir.join(relative).is_file() {
+            out.push(relative.to_string());
         }
     }
     out.sort();

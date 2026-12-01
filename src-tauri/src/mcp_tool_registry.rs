@@ -263,7 +263,7 @@ mod tests {
             .get("tools")
             .and_then(serde_json::Value::as_array)
             .expect("tools array");
-        assert_eq!(tools.len(), 81);
+        assert_eq!(tools.len(), 83);
 
         let known_scopes = loopback_scope_keys()
             .into_iter()
@@ -373,7 +373,7 @@ mod tests {
         .expect("desktop tools list serializes");
         let tools = result["tools"].as_array().expect("tools");
 
-        assert_eq!(tools.len(), 81);
+        assert_eq!(tools.len(), 83);
         assert!(tools.iter().any(|tool| tool["name"] == "read_document"));
         assert!(tools.iter().any(|tool| tool["name"] == "write_document"));
     }

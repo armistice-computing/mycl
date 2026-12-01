@@ -168,6 +168,27 @@ pub(super) fn write_value_store(graph_dir: &Path, store: &LocalValueStore) -> Re
     write_json(&value_store_path(graph_dir, &store.observer), store).map_err(Into::into)
 }
 
+/// Every observer that has a value store in this graph: the shared one (the
+/// empty name) first, then each agent's own.
+pub(crate) fn observers_with_a_store(graph_dir: &Path) -> Result<Vec<String>, String> {
+    let mut observers = vec![String::new()];
+    let Ok(entries) = std::fs::read_dir(graph_dir.join("values")) else {
+        return Ok(observers);
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path().join(VALUE_STORE_FILE);
+        if path.is_file() {
+            let store: LocalValueStore = read_json(&path)?;
+            if value_store_path(graph_dir, &store.observer) != path {
+                return Err("Observer value store identity mismatch".into());
+            }
+            observers.push(store.observer);
+        }
+    }
+    Ok(observers)
+}
+
 #[derive(Serialize, Deserialize)]
 struct RetiredDocumentValues {
     operation_id: String,

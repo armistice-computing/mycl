@@ -422,3 +422,153 @@ fn apfs_physical_path_alias_cannot_select_private_profile_bytes() {
         .unwrap_err()
         .contains("private profile"));
 }
+
+#[test]
+fn trello_selection_captures_converted_notes_without_publishing() {
+    with_source(|app, source, binding| {
+        let board = source.join("board.json");
+        std::fs::write(&board, br#"{"id":"board","name":"Example","lists":[{"id":"l","name":"Inbox"}],"cards":[{"id":"c","idList":"l","name":"First"}]}"#).unwrap();
+        let kind = kind("trello").unwrap();
+        let file = open_selected_source(
+            &board,
+            &crate::profile_paths::profile_dir(app).unwrap(),
+            kind,
+        )
+        .unwrap();
+        let started = crate::app_runtime::async_runtime::block_on(start_capture(
+            app.clone(),
+            binding.clone(),
+            file,
+            kind,
+        ))
+        .unwrap();
+        let scan = started["scanId"].as_str().unwrap();
+        let ready = wait_ready(app, binding, scan);
+        assert_eq!(ready["graphWrites"], false);
+        assert_eq!(ready["conversion"]["format"], "trello");
+        assert!(ready["conversion"]["counts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["count"] == 1));
+        assert!(ready["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "original.json"));
+        assert!(ready["jobId"].is_null());
+        // Direct headless admission has no native chooser marker and cannot
+        // silently become main-window consent.
+        assert!(
+            crate::app_runtime::async_runtime::block_on(crate::vault_ui::review(
+                app.clone(),
+                binding.graph.clone(),
+                scan.into(),
+                "New".into()
+            ))
+            .is_err()
+        );
+        // The real selector records this only after a successful native choice.
+        app.state::<Arc<crate::vault_ui::Runtime>>()
+            .record_chooser_selection(binding.clone(), scan.into())
+            .unwrap();
+        crate::app_runtime::async_runtime::block_on(async {
+            let preview = crate::vault_ui::review(
+                app.clone(),
+                binding.graph.clone(),
+                scan.into(),
+                "New".into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(preview["counts"]["sourceNotes"], 2); // card + human report
+            let admitted = crate::vault_ui::commit(
+                app.clone(),
+                preview["reviewId"].as_str().unwrap().into(),
+                preview["digest"].as_str().unwrap().into(),
+            )
+            .await
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let status = crate::vault_ui::status(
+                    app.clone(),
+                    admitted["jobId"].as_str().unwrap().into(),
+                )
+                .await
+                .unwrap();
+                if status["workerActive"] == false {
+                    assert_eq!(status["destinationAvailable"], true);
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires a consented local fixture: MYCL_CONVERSION_FIXTURE and MYCL_CONVERSION_KIND"]
+fn selected_converter_fixture_can_publish_to_a_fresh_graph() {
+    with_source(|app, _, binding| {
+        let path = std::path::PathBuf::from(std::env::var_os("MYCL_CONVERSION_FIXTURE").unwrap());
+        let requested = std::env::var("MYCL_CONVERSION_KIND").unwrap();
+        assert!(matches!(
+            requested.as_str(),
+            "onenote-folder" | "onenote-section" | "trello"
+        ));
+        let k = kind(&requested).unwrap();
+        let file = open_selected_source(&path, &crate::profile_paths::profile_dir(app).unwrap(), k)
+            .unwrap();
+        let started = crate::app_runtime::async_runtime::block_on(start_capture(
+            app.clone(),
+            binding.clone(),
+            file,
+            k,
+        ))
+        .unwrap();
+        let scan = started["scanId"].as_str().unwrap();
+        let ready = wait_ready(app, binding, scan);
+        let counts = ready["conversion"]["counts"]
+            .as_array()
+            .expect("converted source counts");
+        assert!(counts
+            .iter()
+            .any(|c| c["count"].as_u64().unwrap_or_default() > 0));
+        assert!(ready["jobId"].is_null());
+        app.state::<Arc<crate::vault_ui::Runtime>>()
+            .record_chooser_selection(binding.clone(), scan.into())
+            .unwrap();
+        crate::app_runtime::async_runtime::block_on(async {
+            let review = crate::vault_ui::review(
+                app.clone(),
+                binding.graph.clone(),
+                scan.into(),
+                "Converted".into(),
+            )
+            .await
+            .unwrap();
+            let job = crate::vault_ui::commit(
+                app.clone(),
+                review["reviewId"].as_str().unwrap().into(),
+                review["digest"].as_str().unwrap().into(),
+            )
+            .await
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let s = crate::vault_ui::status(app.clone(), job["jobId"].as_str().unwrap().into())
+                    .await
+                    .unwrap();
+                if s["workerActive"] == false {
+                    assert_eq!(s["destinationAvailable"], true);
+                    eprintln!("published {requested}: {counts:?}");
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+    });
+}

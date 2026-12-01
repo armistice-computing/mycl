@@ -48,7 +48,10 @@ pub(crate) fn kind(value: &str) -> Result<SourceKind, String> {
     match value {
         "folder" => Ok(SourceKind::Folder),
         "zip" => Ok(SourceKind::Zip),
-        _ => Err("source kind must be folder or zip".into()),
+        "trello" => Ok(SourceKind::Trello),
+        "onenote-folder" => Ok(SourceKind::OneNoteFolder),
+        "onenote-section" => Ok(SourceKind::OneNoteSection),
+        _ => Err("unsupported import source kind".into()),
     }
 }
 
@@ -100,15 +103,15 @@ fn open_selected_source_with_hook(
         before_open();
         let file = open_selected_chain(&selected, (private.dev(), private.ino()))?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
-        if matches!(kind, SourceKind::Zip) && meta.nlink() != 1 {
-            return Err("selected ZIP must be an independent file, not a hard link".into());
+        if !kind.directory() && meta.nlink() != 1 {
+            return Err("selected file must be an independent file, not a hard link".into());
         }
         if meta.dev() != expected.dev() || meta.ino() != expected.ino() {
             return Err("selected source changed before opening".into());
         }
         if !match kind {
-            SourceKind::Folder => meta.is_dir(),
-            SourceKind::Zip => meta.is_file(),
+            k if k.directory() => meta.is_dir(),
+            _ => meta.is_file(),
         } {
             return Err("selected source kind mismatch".into());
         }
@@ -297,7 +300,7 @@ pub(crate) fn status(
     let state = state_name(&receipt.state);
     Ok(
         json!({"scanId":scan,"graphId":graph,"graphIncarnation":binding.incarnation,"state":state,"graphWrites":false,
-        "expiresAt":receipt.expires,"error":receipt.error,"fingerprint":receipt.fingerprint,"jobId":receipt.committed_job.as_ref().map(|j|j.job_id.as_str()),
+        "expiresAt":receipt.expires,"error":receipt.error,"conversion":receipt.conversion,"fingerprint":receipt.fingerprint,"jobId":receipt.committed_job.as_ref().map(|j|j.job_id.as_str()),
         "totalEntries":receipt.entries.len(),"entries":entries,
         "nextOffset":if next < receipt.entries.len() {Some(next)} else {None},"complete":next>=receipt.entries.len()}),
     )

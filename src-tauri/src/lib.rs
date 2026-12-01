@@ -4,6 +4,7 @@
 mod vault_preflight;
 mod vault_staging;
 mod vault_capture;
+mod vault_convert;
 mod vault_capture_access;
 mod vault_adoption;
 mod vault_import;
@@ -442,9 +443,27 @@ mod web_fetch;
 // excluded from the headless cell build.
 #[cfg(feature = "desktop")]
 mod window_settings;
+#[cfg(feature = "desktop")]
+mod bundled_notices;
+#[cfg(feature = "desktop")]
+mod quick_note_shortcut;
 // Used by the desktop window only; compiled everywhere so its tests run.
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod window_geometry;
+mod find_replace_text;
+mod redaction_proof;
+mod redaction_reach;
+#[cfg(test)]
+mod importer_version_guard_tests;
+#[cfg(test)]
+mod third_party_notices_guard_tests;
+mod geist_memory_edit;
+mod geist_text_edit;
+mod time_travel_archive;
+mod time_travel_geist;
+mod find_replace_service;
+#[cfg(all(test, feature = "headless", not(feature = "desktop")))]
+mod find_replace_service_tests;
 #[cfg(feature = "desktop")]
 mod app_menu;
 #[cfg(feature = "desktop")]
@@ -493,7 +512,7 @@ use loopback_audit_log::list_loopback_audit_events;
 #[cfg(feature = "desktop")]
 use artifact_roots::{get_artifact_roots, set_artifact_roots};
 #[cfg(feature = "desktop")]
-use vault_native::{select_vault_source, get_vault_capture_status, cancel_vault_capture,
+use vault_native::{vault_source_kinds, select_vault_source, get_vault_capture_status, cancel_vault_capture,
     review_vault_import,commit_vault_import,get_vault_import_status,cancel_vault_import,release_vault_review,list_vault_import_jobs};
 use loopback_owner_launch_info::agent_launch_info;
 use loopback_client_tokens::{
@@ -633,6 +652,11 @@ pub fn run() {
         .on_menu_event(|app, event| app_menu::handle_menu_event(app, event))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(quick_note_shortcut::on_shortcut)
+                .build(),
+        )
         .setup(setup_native_app)
         .invoke_handler(tauri::generate_handler![
             app_menu::set_app_menu,
@@ -669,6 +693,7 @@ pub fn run() {
             terminal_commands::terminal_close,
             agent_launch_info,
             set_artifact_roots,
+            vault_source_kinds,
             select_vault_source,
             review_vault_import,
             commit_vault_import,
@@ -689,6 +714,8 @@ pub fn run() {
             stop_hosted_oauth_listener,
             get_loopback_manifest,
             list_loopback_audit_events,
+            bundled_notices::open_third_party_notices,
+            bundled_notices::open_license_notice,
             list_loopback_client_tokens,
             create_loopback_client_token,
             revoke_loopback_client_token,
@@ -742,6 +769,9 @@ pub fn run() {
             get_window_appearance,
             set_window_appearance,
             start_window_drag,
+            window_settings::open_window,
+            quick_note_shortcut::quick_note_shortcut_get,
+            quick_note_shortcut::quick_note_shortcut_set,
             toggle_window_maximize,
         ])
         .build(tauri::generate_context!())
@@ -750,10 +780,9 @@ pub fn run() {
             // A Dock click with no window showing: the window was closed,
             // which hides it, and the app kept running as the local node.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen {
-                has_visible_windows: false,
-                ..
-            } => window_settings::show_main_window(app),
+            tauri::RunEvent::Reopen { .. } if window_settings::main_window_is_hidden(app) => {
+                window_settings::show_main_window(app)
+            }
             // Quit on macOS raises Exit only; closing the last window
             // elsewhere raises ExitRequested first.
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {

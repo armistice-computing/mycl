@@ -237,6 +237,10 @@ async fn doc_room(
     if let Err(error) = room.configure_projection_flush(graph_id.clone(), Some(doc_id.clone())) {
         return loopback_error(StatusCode::INTERNAL_SERVER_ERROR, &error);
     }
+    let store_pin = match crate::rdf_store_service::SocketPin::for_graph(&graph_dir) {
+        Ok(pin) => pin,
+        Err(error) => return loopback_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
     room.schedule_projection_flush(state.app.clone());
     drop(graph_lease);
     let ws = match subprotocol {
@@ -255,6 +259,7 @@ async fn doc_room(
     let app = state.app.clone();
     ws.on_upgrade(move |socket| async move {
         let _socket_lease = socket_lease;
+        let _store_pin = store_pin;
         serve_room(socket, room, app, graph_id).await;
     })
 }
@@ -307,6 +312,10 @@ async fn workspace_room(
     if let Err(error) = room.configure_projection_flush(graph_id.clone(), None) {
         return loopback_error(StatusCode::INTERNAL_SERVER_ERROR, &error);
     }
+    let store_pin = match crate::rdf_store_service::SocketPin::for_graph(&graph_dir) {
+        Ok(pin) => pin,
+        Err(error) => return loopback_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
     room.schedule_projection_flush(state.app.clone());
     drop(graph_lease);
     let ws = match subprotocol {
@@ -325,6 +334,7 @@ async fn workspace_room(
     let app = state.app.clone();
     ws.on_upgrade(move |socket| async move {
         let _socket_lease = socket_lease;
+        let _store_pin = store_pin;
         serve_room(socket, room, app, graph_id).await;
     })
 }

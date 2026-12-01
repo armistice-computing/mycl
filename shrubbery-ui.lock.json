@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/armistice-computing/mycl-shrubbery.git",
-  "commit": "473124fca115c8a7542da918b65a77fe65c19e2e",
+  "commit": "21a1992c957d70ad31d915a73871f580799c9441",
   "package": "@shrubbery/organism",
   "dist": "apps/organism/dist"
 }

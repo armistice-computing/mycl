@@ -713,3 +713,79 @@ fn inline_html_blocks_are_conservatively_excluded_without_hiding_following_tags(
     assert_eq!(p.tags.warnings.len(), 1);
     assert!(p.tags.warnings[0].contains("HTML-containing"));
 }
+
+/// `order` in graph.json: listed siblings in the listed order, their
+/// unlisted siblings after them (folders, then notes, by path), and a parent
+/// with nothing listed left with no order at all.
+#[test]
+fn export_order_places_listed_siblings_then_the_rest_and_leaves_other_parents_alone() {
+    let manifest = br#"{"format":"mycl-markdown-folder","version":1,"order":["Book/Zed.md","Book/Sub","Book/Alpha.md","Book/Sub/b.md"]}"#;
+    let note = |id: &str| format!("---\nid: \"{id}\"\n---\nbody").into_bytes();
+    let (zed, alpha, mid, a, b, lone1, lone2) = (note("zed"), note("alpha"), note("mid"), note("a"), note("b"), note("l1"), note("l2"));
+    let p = plan(&[
+        ("graph.json", manifest),
+        ("Book/Alpha.md", &alpha),
+        ("Book/Mid.md", &mid),
+        ("Book/Zed.md", &zed),
+        ("Book/Sub/a.md", &a),
+        ("Book/Sub/b.md", &b),
+        ("Book/Other/x.md", &lone1),
+        ("Elsewhere/y.md", &lone2),
+    ]);
+    let order_of = |path: &str| -> Option<u64> {
+        let id = p
+            .documents
+            .iter()
+            .find(|d| d.path == path)
+            .map(|d| d.id.clone())
+            .or_else(|| p.folders.iter().find(|f| f.path == path).map(|f| f.id.clone()))
+            .unwrap_or_else(|| panic!("no row for {path}"));
+        p.order.get(&id).copied()
+    };
+    // Under Book: the three listed, in the listed order; then the unlisted
+    // folder, then the unlisted note.
+    assert_eq!(order_of("Book/Zed.md"), Some(1024));
+    assert_eq!(order_of("Book/Sub"), Some(2048));
+    assert_eq!(order_of("Book/Alpha.md"), Some(3072));
+    assert_eq!(order_of("Book/Other"), Some(4096), "an unlisted folder comes after the listed rows");
+    assert_eq!(order_of("Book/Mid.md"), Some(5120), "an unlisted note comes last, and is not left at 0 where it would be first");
+    // Under Book/Sub: the one listed first, then its sibling.
+    assert_eq!(order_of("Book/Sub/b.md"), Some(1024));
+    assert_eq!(order_of("Book/Sub/a.md"), Some(2048));
+    // Parents with nothing listed: no order at all, as before.
+    assert_eq!(order_of("Book/Other/x.md"), None);
+    assert_eq!(order_of("Elsewhere/y.md"), None);
+    assert_eq!(order_of("Book"), None, "nothing at the top level was listed");
+    assert_eq!(order_of("Elsewhere"), None);
+    assert!(!p.issues.iter().any(|i| i.kind == "unmapped_export_order"), "{:?}", p.issues);
+}
+
+#[test]
+fn export_order_passes_over_what_it_cannot_place_and_says_so() {
+    let manifest = br#"{"format":"mycl-markdown-folder","version":1,"order":["B.md","nowhere.md","B.md",7,"../B.md","graph.json","A.md"]}"#;
+    let (a, b) = (b"---\nid: \"a\"\n---\nA".to_vec(), b"---\nid: \"b\"\n---\nB".to_vec());
+    let p = plan(&[("graph.json", manifest), ("A.md", &a), ("B.md", &b)]);
+    let id = |path: &str| p.documents.iter().find(|d| d.path == path).unwrap().id.clone();
+    assert_eq!(p.order.get(&id("B.md")), Some(&1024));
+    assert_eq!(p.order.get(&id("A.md")), Some(&2048));
+    assert_eq!(p.order.len(), 2);
+    let said: Vec<&str> = p.issues.iter().filter(|i| i.kind == "unmapped_export_order").map(|i| i.message.as_str()).collect();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said.iter().any(|m| m.starts_with("3 path(s) in order name no captured")), "{said:?}");
+    assert!(said.iter().any(|m| m.starts_with("1 path(s) in order are named more than once")), "{said:?}");
+    assert!(said.iter().any(|m| m.starts_with("1 entry(ies) in order are not text")), "{said:?}");
+}
+
+#[test]
+fn a_folder_with_no_order_or_no_manifest_is_planned_as_before() {
+    let a = b"---\nid: \"a\"\n---\nA".to_vec();
+    assert!(plan(&[("graph.json", EXPORT), ("A.md", &a)]).order.is_empty());
+    assert!(plan(&[("A.md", &a)]).order.is_empty());
+    // An order that is not a list is reported and ignored.
+    let odd = plan(&[("graph.json", br#"{"format":"mycl-markdown-folder","version":1,"order":"A.md"}"#), ("A.md", &a)]);
+    assert!(odd.order.is_empty());
+    assert!(odd.issues.iter().any(|i| i.kind == "unmapped_export_order"));
+    // An order in a folder that is not ours is not read at all.
+    let foreign = plan(&[("graph.json", br#"{"order":["A.md"]}"#), ("A.md", &a)]);
+    assert!(foreign.order.is_empty());
+}

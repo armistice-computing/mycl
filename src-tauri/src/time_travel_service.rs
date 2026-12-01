@@ -2,19 +2,11 @@ use crate::app_runtime::AppHandle;
 use crate::{
     app_error::{AppError, AppResult},
     clock,
-    document_history_file_store::read_document_snapshot_payload,
-    document_history_service::current_document_snapshot_with_lease,
     graph_paths::existing_graph_dir,
     storage::read_json,
-    storage_file_ops::read_bytes,
-    time_travel_paths::{
-        document_bytes_relative_path, RESTORE_POINT_WORKSPACE_BYTES_FILE,
-        RESTORE_POINT_WORKSPACE_SNAPSHOT_FILE,
-    },
     time_travel_store::{
         delete_restore_point, list_index_page, read_manifest, read_workspace_bundle,
-        remove_index_entry, upsert_index_entry, write_document_bytes, write_manifest,
-        write_workspace_bundle, ListPage,
+        remove_index_entry, upsert_index_entry, write_manifest, ListPage,
     },
     time_travel_types::{
         DocumentSnapshotRef, RestorePointIndexEntry, RestorePointManifest, RestorePointMetadata,
@@ -23,11 +15,10 @@ use crate::{
     ydoc_paths::{document_ydoc_state_path, workspace_snapshot_path, workspace_ydoc_state_path},
 };
 use serde_json::{json, Value};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
-
-const TIMESTAMP_LABEL: &str = "restore-point";
 
 pub(crate) fn capture_restore_point(
     app: &AppHandle,
@@ -67,6 +58,180 @@ pub(crate) fn capture_restore_point_with_lease(
 ) -> AppResult<Value> {
     let graph_dir = existing_graph_dir(app, graph_id).map_err(AppError::not_found)?;
     let restore_point_id = format!("rp-{}", Uuid::new_v4().simple());
+    let result = capture_archive_point(app, graph_id, &graph_dir, &restore_point_id, trigger, label);
+    if result.is_err() {
+        // A restore point is in the list only once its manifest and index
+        // entry are written, which are the last steps. Whatever a failed
+        // capture left on disk is removed.
+        let _ = delete_restore_point(&graph_dir, &restore_point_id);
+    }
+    result
+}
+
+/// A restore point is a graph archive (see `time_travel_archive`). Nothing is
+/// written into the documents' version history.
+fn capture_archive_point(
+    app: &AppHandle,
+    graph_id: &str,
+    graph_dir: &Path,
+    restore_point_id: &str,
+    trigger: RestorePointTrigger,
+    label: Option<String>,
+) -> AppResult<Value> {
+    let created_at = clock::epoch_millis() as i64;
+    // A freshly-created graph may have neither workspace file yet.
+    let workspace_snapshot = read_workspace_snapshot(graph_dir)?;
+    let workspace_size = std::fs::metadata(workspace_ydoc_state_path(graph_dir))
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+
+    let mut documents = Vec::new();
+    let mut total_doc_size: u64 = 0;
+    for (document_id, title) in workspace_documents(&workspace_snapshot) {
+        // Catalog ghosts: a workspace can list a document that has no record
+        // on disk (hosted catalogs do this, and import carries it over).
+        // Nothing exists to capture, so nothing is lost by skipping; failing
+        // the whole capture here re-ran it every interval against the same
+        // ghost, forever (2026-08-30).
+        if !graph_dir.join("documents").join(&document_id).join("document.json").is_file() {
+            log::warn!(
+                "restore point {restore_point_id}: skipping catalog ghost {document_id} \
+                 (workspace lists it, no document record exists)"
+            );
+            continue;
+        }
+        let state_path = document_ydoc_state_path(graph_dir, &document_id);
+        if !state_path.is_file() {
+            ensure_state_file(app, graph_id, &document_id, &state_path)?;
+        }
+        let size_bytes = std::fs::metadata(&state_path).map(|meta| meta.len()).unwrap_or(0);
+        total_doc_size += size_bytes;
+        // An archive point names no history snapshot. This field holds the
+        // hash of the document's saved state instead, which is what lets
+        // two points be compared document by document.
+        let state_hash = if state_path.is_file() {
+            format!("state:{}", crate::time_travel_archive::file_sha256(&state_path)?)
+        } else {
+            String::new()
+        };
+        documents.push(DocumentSnapshotRef {
+            document_id,
+            title,
+            snapshot_id: state_hash,
+            size_bytes,
+            block_count: 0,
+            char_count: 0,
+            ydoc_bytes_path: None,
+        });
+    }
+
+    let (archive, _counts, warnings) =
+        crate::time_travel_archive::write_archive(graph_dir, graph_id, restore_point_id)?;
+    for warning in &warnings {
+        log::warn!("restore point {restore_point_id}: {warning}");
+    }
+    // A backup may go on without a file it could not read, and says so. A
+    // restore point may not: a restore treats what the point lacks as made
+    // after the point, and removes it.
+    if let Some(unreadable) = warnings.iter().find(|warning| warning.contains("unreadable")) {
+        return Err(AppError::storage(format!(
+            "the restore point was not made, because a file could not be read: {unreadable}"
+        )));
+    }
+
+    let metadata = RestorePointMetadata {
+        folder_count: workspace_array_len(&workspace_snapshot, "folders"),
+        document_count: documents.len() as u64,
+        artifact_count: workspace_array_len(&workspace_snapshot, "artifacts"),
+        wire_count: workspace_array_len(&workspace_snapshot, "wires"),
+        workspace_size_bytes: workspace_size,
+        total_document_size_bytes: total_doc_size,
+    };
+    let manifest = RestorePointManifest {
+        schema_version: RESTORE_POINT_MANIFEST_SCHEMA_VERSION,
+        restore_point_id: restore_point_id.to_string(),
+        graph_id: graph_id.to_string(),
+        created_at,
+        trigger,
+        label,
+        // The hash of the archive file: of what the restore point holds.
+        content_hash_sha256: archive.sha256.clone(),
+        workspace: WorkspaceSnapshotRef {
+            bytes_path: crate::time_travel_archive::ARCHIVE_WORKSPACE_PATH.to_string(),
+            snapshot_path: String::new(),
+            size_bytes: workspace_size,
+        },
+        documents,
+        metadata,
+        geist: None,
+        archive: Some(archive),
+    };
+    write_manifest(graph_dir, &manifest)?;
+
+    let entry = manifest_to_index_entry(&manifest);
+    upsert_index_entry(graph_dir, graph_id, entry.clone())?;
+
+    Ok(restore_point_summary_json(&entry, true))
+}
+
+/// A record from before state files existed may hold its state inside the
+/// record. Reading it once writes the state file. A record that has content
+/// and no state anywhere fails the capture: a restore point must not be
+/// accepted while it silently lacks a document.
+fn ensure_state_file(
+    app: &AppHandle,
+    graph_id: &str,
+    document_id: &str,
+    state_path: &Path,
+) -> AppResult<()> {
+    let record = crate::document_service::read_document_with_lease(
+        app.clone(),
+        graph_id.to_string(),
+        document_id.to_string(),
+    )
+    .map_err(|error| AppError::storage(format!("read {document_id} for its saved state: {error}")))?;
+    if state_path.is_file() {
+        return Ok(());
+    }
+    if !record.ydoc_update_base64.is_empty() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let bytes = STANDARD
+            .decode(record.ydoc_update_base64.as_bytes())
+            .map_err(|error| AppError::storage(format!("decode saved state of {document_id}: {error}")))?;
+        return crate::storage_file_ops::write_bytes(state_path, &bytes).map_err(AppError::storage);
+    }
+    // Judged by content, never by `revision`: a rename alone raises the
+    // revision of a document that is still empty.
+    let provably_empty = [
+        record.blocks.is_empty(),
+        record.body.trim().is_empty(),
+        record.tiptap_xml.trim().is_empty(),
+        record.tree.is_none(),
+    ]
+    .iter()
+    .all(|empty| *empty);
+    if provably_empty {
+        // Nothing to hold. A restore puts this document back to empty.
+        return Ok(());
+    }
+    Err(AppError::storage(format!(
+        "document {document_id} has content but no saved state; open and save it, then make the restore point again"
+    )))
+}
+
+/// The capture as it was until 2026-11-27: a bundle of files plus a history
+/// snapshot in every document (manifest schema 2). Kept for tests only, to
+/// make a restore point of the older shape; such points stay restorable for
+/// one release.
+#[cfg(test)]
+pub(crate) fn capture_bundle_point_for_test(
+    app: &AppHandle,
+    graph_id: &str,
+    trigger: RestorePointTrigger,
+    label: Option<String>,
+) -> AppResult<Value> {
+    let graph_dir = existing_graph_dir(app, graph_id).map_err(AppError::not_found)?;
+    let restore_point_id = format!("rp-{}", Uuid::new_v4().simple());
     let created_at = clock::epoch_millis() as i64;
 
     // Workspace bytes + JSON snapshot are best-effort: a freshly-created graph
@@ -75,7 +240,7 @@ pub(crate) fn capture_restore_point_with_lease(
     let workspace_bytes = read_workspace_ydoc_bytes(&graph_dir)?;
     let workspace_snapshot = read_workspace_snapshot(&graph_dir)?;
 
-    write_workspace_bundle(
+    crate::time_travel_store::write_workspace_bundle(
         &graph_dir,
         &restore_point_id,
         &workspace_bytes,
@@ -84,8 +249,8 @@ pub(crate) fn capture_restore_point_with_lease(
 
     let workspace_size = workspace_bytes.len() as u64;
     let workspace_ref = WorkspaceSnapshotRef {
-        bytes_path: RESTORE_POINT_WORKSPACE_BYTES_FILE.to_string(),
-        snapshot_path: RESTORE_POINT_WORKSPACE_SNAPSHOT_FILE.to_string(),
+        bytes_path: crate::time_travel_paths::RESTORE_POINT_WORKSPACE_BYTES_FILE.to_string(),
+        snapshot_path: crate::time_travel_paths::RESTORE_POINT_WORKSPACE_SNAPSHOT_FILE.to_string(),
         size_bytes: workspace_size,
     };
 
@@ -94,7 +259,7 @@ pub(crate) fn capture_restore_point_with_lease(
     let mut total_doc_size: u64 = 0;
     let snapshot_label = label
         .clone()
-        .or_else(|| Some(format!("{TIMESTAMP_LABEL}/{restore_point_id}")));
+        .or_else(|| Some(format!("restore-point/{restore_point_id}")));
 
     for document_id in document_ids {
         // Catalog ghosts: a workspace can list a document that has no
@@ -116,7 +281,7 @@ pub(crate) fn capture_restore_point_with_lease(
             );
             continue;
         }
-        let snapshot_meta = current_document_snapshot_with_lease(
+        let snapshot_meta = crate::document_history_service::current_document_snapshot_with_lease(
             app,
             graph_id,
             &document_id,
@@ -125,7 +290,7 @@ pub(crate) fn capture_restore_point_with_lease(
         )
         .map_err(AppError::storage)?;
         let payload =
-            read_document_snapshot_payload(&graph_dir, &document_id, &snapshot_meta.snapshot_id)
+            crate::document_history_file_store::read_document_snapshot_payload(&graph_dir, &document_id, &snapshot_meta.snapshot_id)
                 .map_err(AppError::storage)?;
         let char_count = payload.tiptap_xml.chars().count() as u64;
         let block_count = payload.blocks.len() as u64;
@@ -134,7 +299,7 @@ pub(crate) fn capture_restore_point_with_lease(
         // file swap rather than a TS-side reconstruction from the snapshot payload.
         let ydoc_state_path = document_ydoc_state_path(&graph_dir, &document_id);
         let ydoc_bytes = if ydoc_state_path.is_file() {
-            read_bytes(&ydoc_state_path).map_err(AppError::storage)?
+            crate::storage_file_ops::read_bytes(&ydoc_state_path).map_err(AppError::storage)?
         } else {
             // LEGACY inline-only records: `current_document_snapshot` now
             // reads COLD (no sidecar hydration, no legacy backfill), so a
@@ -197,7 +362,7 @@ pub(crate) fn capture_restore_point_with_lease(
                     })?
             }
         };
-        write_document_bytes(&graph_dir, &restore_point_id, &document_id, &ydoc_bytes)?;
+        crate::time_travel_store::write_document_bytes(&graph_dir, &restore_point_id, &document_id, &ydoc_bytes)?;
         let doc_size = char_count + payload.tiptap_xml.len() as u64 + ydoc_bytes.len() as u64;
         total_doc_size += doc_size;
         documents.push(DocumentSnapshotRef {
@@ -207,7 +372,7 @@ pub(crate) fn capture_restore_point_with_lease(
             size_bytes: doc_size,
             block_count,
             char_count,
-            ydoc_bytes_path: Some(document_bytes_relative_path(&document_id)),
+            ydoc_bytes_path: Some(crate::time_travel_paths::document_bytes_relative_path(&document_id)),
         });
     }
 
@@ -220,8 +385,9 @@ pub(crate) fn capture_restore_point_with_lease(
         total_document_size_bytes: total_doc_size,
     };
 
+    let geist = crate::time_travel_geist::capture(&graph_dir, &restore_point_id)?;
     let mut manifest = RestorePointManifest {
-        schema_version: RESTORE_POINT_MANIFEST_SCHEMA_VERSION,
+        schema_version: 2,
         restore_point_id: restore_point_id.clone(),
         graph_id: graph_id.to_string(),
         created_at,
@@ -231,6 +397,8 @@ pub(crate) fn capture_restore_point_with_lease(
         workspace: workspace_ref,
         documents,
         metadata,
+        geist: Some(geist),
+        archive: None,
     };
     manifest.content_hash_sha256 = manifest_content_hash(&manifest);
     write_manifest(&graph_dir, &manifest)?;
@@ -287,7 +455,11 @@ pub(crate) fn restore_point_workspace_payload(
 ) -> AppResult<Value> {
     let graph_dir = existing_graph_dir(app, graph_id).map_err(AppError::not_found)?;
     let manifest = read_manifest(&graph_dir, restore_point_id)?;
-    let (ydoc_bytes, snapshot) = read_workspace_bundle(&graph_dir, restore_point_id)?;
+    let (ydoc_bytes, snapshot) = if manifest.archive.is_some() {
+        crate::time_travel_archive::archived_workspace(&graph_dir, graph_id, restore_point_id)?
+    } else {
+        read_workspace_bundle(&graph_dir, restore_point_id)?
+    };
     Ok(json!({
         "restorePointId": manifest.restore_point_id,
         "graphId": manifest.graph_id,
@@ -378,6 +550,17 @@ fn diff_two_manifests(target: &RestorePointManifest, baseline: &RestorePointMani
     let mut docs_removed: u64 = 0;
     let mut docs_modified: u64 = 0;
     let mut total_char_delta: i64 = 0;
+    let mut total_state_delta: i64 = 0;
+    // An older point counted each document's characters. An archive point
+    // does not read the documents when it is made: it knows the size and the
+    // hash of each one's saved state. Characters are compared only when both
+    // points counted them.
+    let both_counted_characters = target.archive.is_none() && baseline.archive.is_none();
+    // A document is the same in two points if both name the same thing for
+    // it: the same history snapshot, or the same state hash. An older point
+    // and an archive point never name the same thing, so between the two
+    // shapes a document counts as modified when its state size differs.
+    let same_shape = target.archive.is_some() == baseline.archive.is_some();
 
     let baseline_by_id: std::collections::BTreeMap<&str, &DocumentSnapshotRef> = baseline
         .documents
@@ -394,12 +577,20 @@ fn diff_two_manifests(target: &RestorePointManifest, baseline: &RestorePointMani
             None => {
                 docs_added += 1;
                 total_char_delta += target_doc.char_count as i64;
+                total_state_delta += target_doc.size_bytes as i64;
             }
             Some(baseline_doc) => {
-                if baseline_doc.snapshot_id != target_doc.snapshot_id {
+                let modified = if same_shape {
+                    baseline_doc.snapshot_id != target_doc.snapshot_id
+                } else {
+                    baseline_doc.size_bytes != target_doc.size_bytes
+                };
+                if modified {
                     docs_modified += 1;
                     total_char_delta +=
                         target_doc.char_count as i64 - baseline_doc.char_count as i64;
+                    total_state_delta +=
+                        target_doc.size_bytes as i64 - baseline_doc.size_bytes as i64;
                 }
             }
         }
@@ -408,13 +599,22 @@ fn diff_two_manifests(target: &RestorePointManifest, baseline: &RestorePointMani
         if !target_by_id.contains_key(id) {
             docs_removed += 1;
             total_char_delta -= baseline_doc.char_count as i64;
+            total_state_delta -= baseline_doc.size_bytes as i64;
         }
     }
     json!({
         "docsAdded": docs_added,
         "docsRemoved": docs_removed,
         "docsModified": docs_modified,
-        "totalCharDelta": total_char_delta,
+        "totalCharDelta": if both_counted_characters { json!(total_char_delta) } else { Value::Null },
+        "totalStateBytesDelta": if same_shape { json!(total_state_delta) } else { Value::Null },
+        "comparison": if both_counted_characters {
+            "by history snapshot"
+        } else if same_shape {
+            "by saved state"
+        } else {
+            "approximate: one point is of the older shape, so documents are compared by size"
+        },
         "workspaceSizeDelta": target.metadata.workspace_size_bytes as i64
             - baseline.metadata.workspace_size_bytes as i64,
     })
@@ -452,10 +652,11 @@ fn diff_against_current(
     }))
 }
 
+#[cfg(test)]
 fn read_workspace_ydoc_bytes(graph_dir: &Path) -> AppResult<Vec<u8>> {
     let path = workspace_ydoc_state_path(graph_dir);
     if path.is_file() {
-        read_bytes(&path).map_err(AppError::storage)
+        crate::storage_file_ops::read_bytes(&path).map_err(AppError::storage)
     } else {
         Ok(Vec::new())
     }
@@ -471,17 +672,24 @@ fn read_workspace_snapshot(graph_dir: &Path) -> AppResult<Value> {
 }
 
 fn workspace_document_ids(snapshot: &Value) -> Vec<String> {
+    workspace_documents(snapshot).into_iter().map(|(id, _)| id).collect()
+}
+
+/// The workspace's documents as (id, title).
+fn workspace_documents(snapshot: &Value) -> Vec<(String, String)> {
     snapshot
         .get("documents")
         .and_then(Value::as_array)
         .map(|docs| {
             docs.iter()
                 .filter_map(|doc| {
-                    doc.get("documentId")
+                    let id = doc
+                        .get("documentId")
                         .or_else(|| doc.get("document_id"))
                         .or_else(|| doc.get("id"))
-                        .and_then(Value::as_str)
-                        .map(|value| value.to_string())
+                        .and_then(Value::as_str)?;
+                    let title = doc.get("title").and_then(Value::as_str).unwrap_or(id);
+                    Some((id.to_string(), title.to_string()))
                 })
                 .collect()
         })
@@ -497,12 +705,15 @@ fn workspace_array_len(snapshot: &Value, key: &str) -> u64 {
 }
 
 fn manifest_to_index_entry(manifest: &RestorePointManifest) -> RestorePointIndexEntry {
-    let total_size = manifest.workspace.size_bytes
-        + manifest
-            .documents
-            .iter()
-            .map(|doc| doc.size_bytes)
-            .sum::<u64>();
+    // An archive point takes the size of its archive file on disk; an older
+    // point, the sizes its manifest counted.
+    let total_size = match &manifest.archive {
+        Some(archive) => archive.size_bytes,
+        None => {
+            manifest.workspace.size_bytes
+                + manifest.documents.iter().map(|doc| doc.size_bytes).sum::<u64>()
+        }
+    };
     RestorePointIndexEntry {
         restore_point_id: manifest.restore_point_id.clone(),
         created_at: manifest.created_at,
@@ -513,9 +724,11 @@ fn manifest_to_index_entry(manifest: &RestorePointManifest) -> RestorePointIndex
         document_count: manifest.metadata.document_count,
         folder_count: manifest.metadata.folder_count,
         artifact_count: manifest.metadata.artifact_count,
+        archive: manifest.archive.is_some(),
     }
 }
 
+#[cfg(test)]
 fn manifest_content_hash(manifest: &RestorePointManifest) -> String {
     let mut hasher = Sha256::new();
     hasher.update(manifest.graph_id.as_bytes());
@@ -543,6 +756,10 @@ fn restore_point_summary_json(entry: &RestorePointIndexEntry, is_latest: bool) -
         "documentCount": entry.document_count,
         "folderCount": entry.folder_count,
         "artifactCount": entry.artifact_count,
+        // "archive": a graph archive, made since 2026-11-27. "bundle": the
+        // older shape, which holds less (no files, no ratings) and stays
+        // restorable for one release.
+        "format": if entry.archive { "archive" } else { "bundle" },
     })
 }
 
@@ -744,7 +961,7 @@ mod tests {
             for doc_id in ["cap-doc-a", "cap-doc-b"] {
                 let sidecar =
                     std::fs::read(document_ydoc_state_path(&graph_dir, doc_id)).expect("sidecar");
-                let captured = crate::time_travel_store::read_document_bytes(
+                let captured = crate::time_travel_archive::archived_document_state(
                     &graph_dir,
                     &restore_point_id,
                     doc_id,
@@ -758,7 +975,7 @@ mod tests {
 
             // (c) The legacy inline-only record: the bounded fallback
             // backfilled the sidecar and captured the REAL history bytes.
-            let captured_legacy = crate::time_travel_store::read_document_bytes(
+            let captured_legacy = crate::time_travel_archive::archived_document_state(
                 &graph_dir,
                 &restore_point_id,
                 legacy_id,
@@ -799,9 +1016,18 @@ mod tests {
                 .expect_err("a failing legacy fallback must fail the capture");
             let message = error.to_string();
             assert!(
-                message.contains("fallback"),
-                "capture failure names the fallback seam: {message}"
+                message.contains("saved state"),
+                "capture failure says the document's saved state could not be had: {message}"
             );
+            // A capture that failed leaves no half-made restore point behind.
+            let listed = crate::time_travel_store::read_index(&graph_dir, graph_id).expect("index");
+            assert_eq!(listed.entries.len(), 1, "only the first, good restore point is listed");
+            let folders = std::fs::read_dir(crate::time_travel_paths::restore_points_dir(&graph_dir))
+                .expect("restore points folder")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_dir())
+                .count();
+            assert_eq!(folders, 1, "the failed capture's folder is removed");
         });
 
         std::env::remove_var("GARDEN_PROFILE_DIR");
@@ -880,8 +1106,8 @@ mod tests {
                 .expect_err("an edited record with no recoverable Y.Doc state must fail capture");
             let message = error.to_string();
             assert!(
-                message.contains("refusing to write an empty restore payload"),
-                "capture refusal names the mechanism: {message}"
+                message.contains("has content but no saved state"),
+                "capture refusal says what is wrong: {message}"
             );
         });
 
@@ -980,15 +1206,19 @@ mod tests {
 
             // The captured Y.Doc payload for the renamed-empty document is an
             // accepted zero-byte payload — honest empty, not silent loss.
-            let captured = crate::time_travel_store::read_document_bytes(
+            let captured = crate::time_travel_archive::archived_document_state(
                 &graph_dir,
                 &restore_point_id,
                 doc_id,
-            )
-            .expect("captured bytes for renamed-empty document");
+            );
             assert!(
-                captured.is_empty(),
-                "a content-empty renamed document captures an empty Y.Doc payload"
+                captured.is_none(),
+                "a content-empty renamed document has no state for the archive to hold"
+            );
+            let manifest = read_manifest(&graph_dir, &restore_point_id).expect("manifest");
+            assert!(
+                manifest.documents.iter().any(|doc| doc.document_id == doc_id),
+                "the restore point still lists it, so a restore puts it back to empty"
             );
         });
 

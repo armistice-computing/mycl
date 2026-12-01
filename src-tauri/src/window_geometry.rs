@@ -7,6 +7,51 @@ use serde::{Deserialize, Serialize};
 /// Below this the sidebar and a document no longer fit side by side.
 pub(crate) const WINDOW_MIN_WIDTH: f64 = 960.0;
 pub(crate) const WINDOW_MIN_HEIGHT: f64 = 600.0;
+
+/// The main window's label.
+pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Label prefixes of the windows `open_window` makes. The default capability
+/// (capabilities/default.json) lists the same two patterns.
+pub(crate) const FULL_WINDOW_PREFIX: &str = "window-";
+pub(crate) const NOTE_WINDOW_PREFIX: &str = "note-";
+
+/// Accept only a path inside the app, and return it as Tauri is to be given
+/// it: with its leading `/`. Tauri joins the value to the app's URL as a
+/// relative reference, and a reference that starts with one `/` replaces the
+/// path and keeps the origin, whatever follows. Without the slash,
+/// `https://host/` or `javascript:...` would be read as a whole URL, so the
+/// slash is never stripped. `//host` and `/\host` are the forms read as
+/// another host. The join is also done here, against both kinds of app URL,
+/// and the result must stay on the same origin.
+pub(crate) fn checked_app_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let refused = |why: &str| Err(format!("open_window: path refused: {why}"));
+    if !path.starts_with('/') {
+        return refused("it must start with /");
+    }
+    if path.starts_with("//") || path.contains('\\') {
+        return refused("it names another host");
+    }
+    if path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return refused("it holds a space or a control character");
+    }
+    if path.len() > 2048 {
+        return refused("it is longer than 2048 bytes");
+    }
+    for base in ["tauri://localhost", "http://localhost:1420/"] {
+        let base = url::Url::parse(base).map_err(|error| error.to_string())?;
+        let same_origin = base.join(path).is_ok_and(|joined| {
+            joined.scheme() == base.scheme()
+                && joined.host_str() == base.host_str()
+                && joined.port() == base.port()
+        });
+        if !same_origin {
+            return refused("it leaves the app");
+        }
+    }
+    Ok(std::path::PathBuf::from(path))
+}
+
 /// A restored window must show at least this much of its top edge on some
 /// display, in points, so its title bar can be reached and dragged.
 const RESTORE_VISIBLE_WIDTH: f64 = 160.0;
@@ -68,6 +113,67 @@ impl WindowGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_window_takes_only_a_path_inside_the_app() {
+        // The leading slash is kept: it is what holds the join to the origin.
+        assert_eq!(
+            checked_app_path("/g/default_x1?d=doc-1&posture=note").unwrap(),
+            std::path::PathBuf::from("/g/default_x1?d=doc-1&posture=note")
+        );
+        assert_eq!(checked_app_path("/").unwrap(), std::path::PathBuf::from("/"));
+        for refused in [
+            "",
+            "g/default_x1",
+            "https://example.test/",
+            "//example.test/x",
+            "/\\example.test/x",
+            "/g/a\nb",
+            "/ https://example.test/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(checked_app_path(refused).is_err(), "{refused:?} was accepted");
+        }
+    }
+
+    /// What Tauri does with an accepted path (manager/webview.rs: the app's
+    /// URL joined with the path). A path that looks like a URL after its
+    /// slash must stay a path.
+    #[test]
+    fn an_accepted_path_joins_to_the_apps_own_origin() {
+        for path in [
+            "/https://example.test/x",
+            "/javascript:alert(1)",
+            "/a:b",
+            "/g/x?u=https://example.test/",
+        ] {
+            let accepted = checked_app_path(path).unwrap();
+            for base in ["tauri://localhost", "http://localhost:5180/"] {
+                let base = url::Url::parse(base).unwrap();
+                let joined = base.join(&accepted.to_string_lossy()).unwrap();
+                assert_eq!(joined.scheme(), base.scheme(), "{path}");
+                assert_eq!(joined.host_str(), base.host_str(), "{path}");
+                assert_eq!(joined.port(), base.port(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_capability_lists_the_labels_open_window_makes() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let windows: Vec<&str> = capability["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|window| window.as_str())
+            .collect();
+        assert!(windows.contains(&MAIN_WINDOW_LABEL));
+        assert!(windows.contains(&format!("{FULL_WINDOW_PREFIX}*").as_str()));
+        assert!(windows.contains(&format!("{NOTE_WINDOW_PREFIX}*").as_str()));
+    }
+
 
     const LAPTOP: DisplayBounds = DisplayBounds {
         x: 0.0,

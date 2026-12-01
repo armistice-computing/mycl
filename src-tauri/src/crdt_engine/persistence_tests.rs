@@ -3788,9 +3788,28 @@ fn workspace_rename_updates_document_record_and_workspace_rdf() {
             })
             .await
             .expect("seed workspace");
+            // A matching title must not hydrate or backfill legacy history.
+            let manifest_path = graph_dir.join("documents").join(document_id).join("document.json");
+            let sidecar = crate::ydoc_paths::document_ydoc_state_path(&graph_dir, document_id);
+            let history = yrs::Doc::new();
+            {
+                let mut txn = history.transact_mut();
+                let map = txn.get_or_insert_map("preservation-test");
+                map.insert(&mut txn, "sentinel", "keep this CRDT state");
+            }
+            let original_state = history.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+            let mut manifest: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&manifest_path).unwrap(),
+            ).unwrap();
+            use base64::Engine as _;
+            manifest["ydocUpdateBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(&original_state));
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            std::fs::remove_file(&sidecar).unwrap();
             persist_workspace(&app, graph_id, &graph_dir, &room, "seed-workspace")
                 .await
                 .expect("seed projection");
+            assert!(!sidecar.exists(), "unchanged title must not backfill CRDT state");
+            std::fs::write(&sidecar, &original_state).unwrap();
             room.update_doc(|_doc, txn| {
                 update_workspace_document(
                     txn,
@@ -3812,6 +3831,7 @@ fn workspace_rename_updates_document_record_and_workspace_rdf() {
             .expect("renamed document");
             assert_eq!(record.title, "New title");
             assert_eq!(record.revision, 1);
+            assert_eq!(std::fs::read(&sidecar).unwrap(), original_state, "rename preserves CRDT bytes");
             let store = crate::rdf_service::open_graph_store(&graph_dir).expect("graph RDF");
             // Titles are workspace-owned RDF. The document projection owns
             // content/storage predicates but deliberately not dcterms:title.
@@ -3839,6 +3859,148 @@ fn workspace_rename_updates_document_record_and_workspace_rdf() {
                     .to_string(),
                 "\"New title\""
             );
+        });
+    });
+}
+
+/// Warm synthetic graphs; measures the two operations the MCP create handler
+/// awaits, not transport, browser rendering, or first-keystroke durability.
+#[test]
+#[ignore = "synthetic creation timing; run explicitly with --ignored --nocapture"]
+fn creation_pipeline_timing() {
+    with_profile("creation-pipeline-timing", || {
+        crate::app_runtime::async_runtime::block_on(async {
+            let app = crate::tauri_runtime::build_mock_app_for_tests(true);
+            for count in [0, 64, 256] {
+                let graph_id = format!("creation-timing-{count}");
+                create_graph_service(&app, CreateGraphInput {
+                    title: graph_id.clone(), graph_id: Some(graph_id.clone()),
+                    description: None, operation_id: None,
+                }).unwrap();
+                let graph_dir = existing_graph_dir(&app, &graph_id).unwrap();
+                for i in 0..count {
+                    crate::document_service::create_document(app.clone(),
+                        crate::document_types::CreateDocumentInput {
+                            graph_id: graph_id.clone(), document_id: Some(format!("seed-{i}")),
+                            title: format!("Seed {i}"),
+                        }).unwrap();
+                }
+                let room = app.state::<RoomRegistry>().get_or_create(
+                    &format!("workspace:{graph_id}"),
+                    crate::ydoc_paths::workspace_ydoc_state_path(&graph_dir),
+                ).await.unwrap();
+                room.update_doc(|_doc, txn| {
+                    for i in 0..count {
+                        write_workspace_document(txn, &json!({
+                            "documentId": format!("seed-{i}"), "title": format!("Seed {i}"),
+                            "order": i, "updatedAt": 1,
+                        })).unwrap();
+                    }
+                    Ok(())
+                }).await.unwrap();
+                persist_workspace(&app, &graph_id, &graph_dir, &room, "fixture-seed").await.unwrap();
+                for round in 0..3 {
+                    let started = std::time::Instant::now();
+                    crate::crdt_queue::enqueue_crdt_operation(app.clone(), EnqueueCrdtOperationInput {
+                        kind: "workspace.createDocument".into(), graph_id: graph_id.clone(), document_id: None,
+                        payload: json!({"documentId": format!("new-{round}"), "title": "New note"}),
+                    }).await.unwrap();
+                    let created = started.elapsed();
+                    crate::crdt_projection_flush::flush_graph_projection(app.clone(), &graph_id).await.unwrap();
+                    eprintln!("creation-total seeded={count} round={round} create_us={} extra_flush_us={} total_us={}",
+                        created.as_micros(), (started.elapsed() - created).as_micros(), started.elapsed().as_micros());
+                    assert!(graph_dir.join("documents").join(format!("new-{round}")).join("document.json").is_file());
+                }
+            }
+        });
+    });
+}
+
+
+/// insert_blocks onto an id the document already holds: the same text counts
+/// as inserted already; other text is refused, naming the id, and nothing
+/// changes. Until 2026-11-30 the other text was dropped without a word.
+/// And read_blocks from an id the document does not have is an error, where
+/// it used to hand back the first blocks of the document.
+#[test]
+fn insert_onto_a_held_id_refuses_other_text_and_read_blocks_refuses_an_unknown_id() {
+    with_profile("garden-insert-held-id", || {
+        crate::app_runtime::async_runtime::block_on(async {
+            let app = crate::tauri_runtime::build_mock_app_for_tests(true);
+            let graph_id = "insert-held-id";
+            let document_id = "insert-held-doc";
+            create_graph_service(
+                &app,
+                CreateGraphInput {
+                    title: "Insert Held Id".to_string(),
+                    graph_id: Some(graph_id.to_string()),
+                    description: None,
+                    operation_id: None,
+                },
+            )
+            .expect("create graph");
+            let paragraph = |id: &str, text: &str| {
+                json!({ "type": "paragraph", "attrs": { "data-block-id": id }, "content": [{ "type": "text", "text": text }] })
+            };
+            document_write_classified(
+                &app,
+                &CrdtOperation {
+                    operation_id: "held-seed".to_string(),
+                    kind: "document.write".to_string(),
+                    graph_id: graph_id.to_string(),
+                    document_id: Some(document_id.to_string()),
+                    payload: json!({
+                        "title": "Held",
+                        "expectedRevision": 0,
+                        "tiptapJson": { "type": "doc", "content": [paragraph("block-first", "first text"), paragraph("block-have", "held text")] }
+                    }),
+                    enqueue_timestamp: "1".to_string(),
+                },
+            )
+            .await
+            .expect("seed document");
+            let insert = |operation_id: &str, blocks: Vec<Value>| CrdtOperation {
+                operation_id: operation_id.to_string(),
+                kind: "block.insert".to_string(),
+                graph_id: graph_id.to_string(),
+                document_id: Some(document_id.to_string()),
+                payload: json!({
+                    "graphIncarnation": current_graph_incarnation(&app, graph_id),
+                    "tiptapJson": { "type": "doc", "content": blocks }
+                }),
+                enqueue_timestamp: "2".to_string(),
+            };
+
+            let same = super::block_ops::apply(&app, &insert("held-same", vec![paragraph("block-have", "held text")]))
+                .await
+                .expect("the same text under the held id counts as inserted already");
+            assert_eq!(same["blocks_inserted"], json!(0), "{same}");
+            assert_eq!(same["existing_block_ids"], json!(["block-have"]), "{same}");
+
+            let other = super::block_ops::apply(&app, &insert("held-other", vec![paragraph("block-have", "new text")]))
+                .await
+                .expect_err("other text under a held id is refused");
+            assert!(other.contains("block-have") && other.contains("other text"), "{other}");
+
+            let twice = super::block_ops::apply(
+                &app,
+                &insert("held-twice", vec![paragraph("block-new", "a"), paragraph("block-new", "b")]),
+            )
+            .await
+            .expect_err("one id named twice in an insert is refused");
+            assert!(twice.contains("block-new") && twice.contains("more than once"), "{twice}");
+
+            let read = |block_id: &str| {
+                let app = app.clone();
+                let arguments = json!({ "graph_id": graph_id, "document_id": document_id, "blockId": block_id, "limit": 1, "format": "xml" });
+                async move { crate::document_mcp_blocks::mcp_local_read_blocks_for_tests(app, &arguments).await }
+            };
+            let stored = read("block-have").await.expect("read from a block the document has").to_string();
+            assert!(stored.contains("held text"), "{stored}");
+            assert!(!stored.contains("new text") && !stored.contains("first text"), "{stored}");
+
+            let unknown = read("block-c31fee14").await.expect_err("an unknown block id is an error");
+            assert!(unknown.contains("block-c31fee14 not found in document insert-held-doc"), "{unknown}");
         });
     });
 }

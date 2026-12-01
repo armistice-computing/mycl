@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn memory_archive_blocks_project_content_authority() {
         let archived_at = "1789056000123";
-        let memories = vec![LocalMemoryRecord {
+        let memories = vec![LocalMemoryRecord { edited_at: None, edited_by: None,
             anchors: Vec::new(),
             number: 42,
             block_id: "original-memory-block".into(),

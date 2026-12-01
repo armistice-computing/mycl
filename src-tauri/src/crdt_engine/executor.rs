@@ -498,7 +498,8 @@ async fn apply_operation_inner(
         }
     }
     if matches!(kind, "document.write" | "document.editComment" | "document.ingestMarkdownOriginal"
-        | "document.uploadIngest" | "block.insert" | "block.update" | "block.editText" | "block.delete") {
+        | "document.uploadIngest" | "block.insert" | "block.update" | "block.editText" | "block.replaceText"
+        | "block.delete") {
         let document_id = operation.document_id.as_deref().or_else(|| {
             operation.payload.get("documentId").or_else(|| operation.payload.get("document_id")).and_then(Value::as_str)
         });
@@ -549,7 +550,7 @@ async fn apply_operation_inner(
         "import.webClip" => super::web_clip_ops::apply_classified(app, operation)
             .await
             .map_err(ApplyOperationError::from),
-        "block.insert" | "block.update" | "block.editText" | "block.delete" => {
+        "block.insert" | "block.update" | "block.editText" | "block.replaceText" | "block.delete" => {
             super::block_ops::apply_classified(app, operation)
                 .await
                 .map_err(ApplyOperationError::from)
@@ -567,6 +568,7 @@ async fn apply_operation_inner(
         | "workspace.deleteArtifact"
         | "workspace.createWire"
         | "workspace.refreshWire"
+        | "workspace.refreshWires"
         | "workspace.deleteWire" => super::workspace_ops::apply_classified(app, operation)
             .await
             .map_err(ApplyOperationError::from),

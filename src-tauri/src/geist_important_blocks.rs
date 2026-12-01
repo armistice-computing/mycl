@@ -186,6 +186,19 @@ pub(crate) fn important_entries(app: &AppHandle, graph_id: &str) -> Result<Vec<I
         {
             continue;
         }
+        // Since 2026-10-22 the scorer ranks every block that exists, from a
+        // baseline, so that a block is not unranked for want of a rating. On
+        // this page that listed blocks nobody had ever valued or wired, at
+        // importance 0.0, as "what has become important": on a new graph,
+        // most of the page. A block is here because someone valued it or
+        // wired it.
+        let valued = score.get("combined_importance").and_then(serde_json::Value::as_f64).is_some()
+            || json_f64(score, "cumulative_importance") != 0.0
+            || json_f64(score, "cumulative_valence") != 0.0
+            || json_str(score, "last_valuated_at").is_some();
+        if !valued && json_u64(score, "block_wire_count") == 0 {
+            continue;
+        }
         let document = documents
             .entry(document_id.to_string())
             .or_insert_with(|| {

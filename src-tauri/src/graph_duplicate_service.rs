@@ -304,6 +304,13 @@ fn duplicate_graph_blocking(
         // into an operation failure.
         publication.sync_publication_parents_best_effort();
         repair_published_graph_projections_best_effort(app, target_graph);
+        // The Geist stores came with the files. What is made from them (the
+        // memories' and ratings' RDF copies, the Song's and Diary's pages)
+        // is rebuilt for the new graph; a failure is logged and leaves the
+        // stores, which are right.
+        for warning in crate::time_travel_geist::reproject(app, target_graph_dir, new_graph_id) {
+            log::warn!("duplicate {new_graph_id}: not rebuilt from the Geist stores: {warning}");
+        }
         Ok((copy_counts, rdf_quad_count))
     })();
 

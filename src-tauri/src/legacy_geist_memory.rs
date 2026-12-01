@@ -202,7 +202,7 @@ pub(crate) fn parse_memory(
         numbers.insert(n);
         store.memories.insert(
             key,
-            LocalMemoryRecord {
+            LocalMemoryRecord { edited_at: None, edited_by: None,
                 anchors: Vec::new(),
                 number: n,
                 block_id: entry.b,
@@ -251,7 +251,7 @@ pub(crate) fn parse_memory(
             if !numbers.insert(n) {
                 return Err("memory number appears in multiple active/archive records".into());
             }
-            memories.push(LocalMemoryRecord {
+            memories.push(LocalMemoryRecord { edited_at: None, edited_by: None,
                 anchors: Vec::new(),
                 number: n,
                 block_id: block_id(node)?.into(),

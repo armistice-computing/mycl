@@ -118,6 +118,33 @@ pub(crate) fn set_nightly(graph_dir: &Path, enabled: bool) -> Result<GraphSettin
     Ok(settings)
 }
 
+/// A copy of a graph (a duplicate, an import) carries the dream settings of
+/// the graph it was made from. The consent to be dreamed on unattended was
+/// given for that graph, not for the copy: it is switched off here, and the
+/// person turns it on for the new graph if they want it. A settings file
+/// that cannot be read is removed, so the copy starts from the defaults,
+/// which have nightly dreaming off. Returns true if anything was changed.
+pub(crate) fn withhold_nightly_consent(graph_dir: &Path) -> Result<bool, String> {
+    let path = settings_path(graph_dir);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let (mut settings, problem) = read_reported(graph_dir);
+    if problem.is_some() {
+        std::fs::remove_file(&path).map_err(|error| format!("remove unreadable dream settings: {error}"))?;
+        return Ok(true);
+    }
+    match settings.nightly.as_mut() {
+        Some(nightly) if nightly.enabled => {
+            nightly.enabled = false;
+            nightly.changed_at = crate::clock::timestamp();
+            write(graph_dir, &settings)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn write(graph_dir: &Path, settings: &GraphSettings) -> Result<(), String> {
     settings.validate()?;
     let path = settings_path(graph_dir);

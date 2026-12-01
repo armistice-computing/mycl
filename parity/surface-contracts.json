@@ -646,6 +646,8 @@
         "insert_blocks",
         "update_blocks",
         "edit_block_text",
+        "find_replace",
+        "refresh_wires",
         "edit_comment"
       ],
       "schemaStatus": "accepted",

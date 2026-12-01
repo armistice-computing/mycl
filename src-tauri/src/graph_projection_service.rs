@@ -92,7 +92,7 @@ mod summary_tests {
 
     #[test]
     fn workspace_and_mcp_stats_keep_numeric_counts() {
-        let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap();
+        let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         crate::app_runtime::async_runtime::block_on(async {
             let handle = crate::tauri_runtime::build_mock_app_for_tests(true);
             let id = format!("summary-{}", uuid::Uuid::new_v4());

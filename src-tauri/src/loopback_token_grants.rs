@@ -50,6 +50,8 @@ pub(crate) const GARDEN_MCP_TOOLS: &[&str] = &[
     "insert_blocks",
     "update_blocks",
     "edit_block_text",
+    "find_replace",
+    "refresh_wires",
     "delete",
     "rename",
     "make_document_editable",
@@ -182,6 +184,7 @@ pub(crate) const HIVEMIND_MCP_TOOLS: &[&str] = &[
     "duplicate_graph",
     "edit_block_text",
     "edit_comment",
+    "find_replace",
     "get_block",
     "get_block_values",
     "get_document_history",
@@ -201,6 +204,7 @@ pub(crate) const HIVEMIND_MCP_TOOLS: &[&str] = &[
     "read_document",
     "read_document_at_snapshot",
     "recall",
+    "refresh_wires",
     "remember",
     "rename",
     "search_blocks",
@@ -682,7 +686,7 @@ mod tests {
         ] {
             assert!(!GARDEN_MCP_TOOLS.contains(&redundant), "{redundant} was left out of the garden profile");
         }
-        assert_eq!(GARDEN_MCP_TOOLS.len(), 50);
+        assert_eq!(GARDEN_MCP_TOOLS.len(), 52);
         let unique = GARDEN_MCP_TOOLS.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(unique.len(), GARDEN_MCP_TOOLS.len());
         assert!(mcp_tool_names_for_grant_profile(Some(DEVELOPER_PROFILE_ID)).is_none());

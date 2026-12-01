@@ -374,6 +374,43 @@
         "graphId"
       ]
     },
+    "refresh_wires": {
+      "required": [
+        "graphId"
+      ],
+      "properties": [
+        "documentIds",
+        "graphId",
+        "graph_id"
+      ]
+    },
+    "find_replace": {
+      "required": [
+        "find",
+        "graphId"
+      ],
+      "properties": [
+        "apply",
+        "caseSensitive",
+        "commentItems",
+        "comments",
+        "documentIds",
+        "documents",
+        "extras",
+        "find",
+        "geistItems",
+        "folderId",
+        "graphId",
+        "graph_id",
+        "includeTitles",
+        "limit",
+        "matches",
+        "regex",
+        "replacement",
+        "restorePoint",
+        "wholeWord"
+      ]
+    },
     "edit_block_text": {
       "required": [
         "blockId",
@@ -635,6 +672,7 @@
       "properties": [
         "documentId",
         "document_id",
+        "editable",
         "graphId",
         "graph_id"
       ]

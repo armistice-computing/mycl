@@ -37,6 +37,12 @@ pub(crate) struct LocalMemoryRecord {
     pub(crate) last_active: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rememberer: Option<crate::document_chronicle::ChronicleActor>,
+    /// Set when the words were changed after the memory was made (a find and
+    /// replace). The rememberer and the dates above stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited_by: Option<crate::document_chronicle::ChronicleActor>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -134,6 +140,10 @@ pub(crate) fn memory_json(memory: &LocalMemoryRecord) -> serde_json::Value {
         "rememberer": memory.rememberer,
     });
     if !memory.anchors.is_empty() { value["anchors"] = serde_json::json!(memory.anchors); }
+    if let Some(edited_at) = &memory.edited_at {
+        value["editedAt"] = serde_json::json!(edited_at);
+        value["editedBy"] = serde_json::json!(memory.edited_by);
+    }
     value
 }
 
@@ -156,7 +166,7 @@ mod tests {
 
     #[test]
     fn memory_sort_key_prefers_last_active_when_newer() {
-        let recent = LocalMemoryRecord {
+        let recent = LocalMemoryRecord { edited_at: None, edited_by: None,
             anchors: Vec::new(),
             number: 1,
             block_id: "memory-1".to_string(),
@@ -165,7 +175,7 @@ mod tests {
             last_active: "2000".to_string(),
             rememberer: None,
         };
-        let legacy = LocalMemoryRecord {
+        let legacy = LocalMemoryRecord { edited_at: None, edited_by: None,
             anchors: Vec::new(),
             number: 2,
             block_id: "memory-2".to_string(),

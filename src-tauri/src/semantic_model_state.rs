@@ -298,8 +298,7 @@ mod tests {
     #[test]
     fn fresh_profile_initializes_default_constitution_for_local_ai() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _env = EnvVarGuard::capture();
         let profile = temp_profile_dir("fresh-profile");
         std::env::set_var("GARDEN_PROFILE_DIR", &profile);
@@ -324,8 +323,7 @@ mod tests {
     #[test]
     fn malformed_override_fails_without_corrupting_prior_constitution() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _env = EnvVarGuard::capture();
         let profile = temp_profile_dir("malformed-override");
         let omphalos_dir = profile.join("omphalos");
@@ -357,8 +355,7 @@ mod tests {
     #[test]
     fn existing_store_constitution_is_not_replaced_by_default() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _env = EnvVarGuard::capture();
         let profile = temp_profile_dir("existing-store");
         std::env::set_var("GARDEN_PROFILE_DIR", &profile);
@@ -386,8 +383,7 @@ mod tests {
     #[test]
     fn explicit_omphalos_constitution_is_used_without_overwriting_it() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _env = EnvVarGuard::capture();
         let explicit_profile = temp_profile_dir("explicit-profile");
         let explicit_omphalos = temp_profile_dir("explicit-omphalos");
@@ -422,8 +418,7 @@ mod tests {
     #[test]
     fn read_semantic_model_config_remote_path_skips_omphalos_entirely() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _remote_serial =
             crate::semantic_model_remote::test_support::remote_embeddings_test_serial()
                 .lock()
@@ -472,8 +467,7 @@ mod tests {
     #[test]
     fn read_semantic_model_config_remote_path_honors_batch_size_override_file() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _remote_serial =
             crate::semantic_model_remote::test_support::remote_embeddings_test_serial()
                 .lock()
@@ -524,8 +518,7 @@ mod tests {
     #[test]
     fn read_semantic_model_config_local_path_unchanged_when_env_unset() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _remote_serial =
             crate::semantic_model_remote::test_support::remote_embeddings_test_serial()
                 .lock()
@@ -550,8 +543,7 @@ mod tests {
     #[test]
     fn read_semantic_model_config_migrates_real_legacy_onnx_constitution_end_to_end() {
         let _serial = crate::tauri_runtime::profile_env_serial()
-            .lock()
-            .expect("profile env mutex");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _remote_serial =
             crate::semantic_model_remote::test_support::remote_embeddings_test_serial()
                 .lock()

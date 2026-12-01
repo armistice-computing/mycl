@@ -36,6 +36,8 @@ pub mod workspace_ops;
 #[cfg(all(test, feature = "headless", not(feature = "desktop")))]
 mod chronicle_tests;
 #[cfg(all(test, feature = "headless", not(feature = "desktop")))]
+mod replace_text_tests;
+#[cfg(all(test, feature = "headless", not(feature = "desktop")))]
 mod persistence_tests;
 #[cfg(all(test, feature = "headless", not(feature = "desktop")))]
 mod workspace_ops_poison_tests;

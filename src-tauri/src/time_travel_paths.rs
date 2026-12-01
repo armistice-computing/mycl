@@ -50,6 +50,7 @@ pub(crate) fn restore_point_document_bytes_path(
 
 /// Relative path stored inside the manifest for a document's Y.Doc bytes.
 /// Resolved against `restore_point_dir(graph_dir, restore_point_id)` at read time.
+#[cfg(test)]
 pub(crate) fn document_bytes_relative_path(document_id: &str) -> String {
     format!("documents/{document_id}.bin")
 }

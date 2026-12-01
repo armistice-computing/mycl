@@ -687,6 +687,170 @@ fn delete_manual_document_snapshot_with_lease(
     Ok(())
 }
 
+/// Every string a kept version holds, one to a line, and its XML again
+/// without tags, so a word that is half bold is one word.
+fn snapshot_text(payload: &LocalDocumentSnapshotPayload) -> String {
+    fn strings(value: &serde_json::Value, text: &mut String) {
+        match value {
+            serde_json::Value::String(string) => {
+                text.push_str(string);
+                text.push('\n');
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, text)),
+            serde_json::Value::Object(fields) => fields.values().for_each(|item| strings(item, text)),
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    // The strings as they are: the XML among them whole, with its
+    // attributes (a link's address, an image's description).
+    if let Ok(value) = serde_json::to_value(payload) {
+        strings(&value, &mut text);
+    }
+    let mut in_tag = false;
+    for character in payload.tiptap_xml.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            other if !in_tag => text.push(other),
+            _ => {}
+        }
+    }
+    text
+}
+
+/// A redaction: drop every kept version, of every document of the graph,
+/// that holds a match (Eschaton, 2026-11-29: drop, do not rewrite; a
+/// rewritten version is no longer a true record of its day).
+///
+/// A version is dropped whole, automatic or manual. One version is left: the
+/// newest automatic one of a document that itself still holds the word
+/// (`still_holding`, a read-only import for example). It is the document as
+/// it is now, and the next save would only make it again.
+///
+/// A version whose file cannot be read is dropped too: it cannot be shown to
+/// be clean, and a version that cannot be read is of no use.
+pub(crate) fn drop_versions_that_hold(
+    app: &AppHandle,
+    graph_id: &str,
+    spec: &crate::find_replace_text::FindSpec,
+    still_holding: &std::collections::BTreeSet<String>,
+) -> Result<serde_json::Value, String> {
+    let _lease = crate::crdt_engine::persistence_coordinator::
+        acquire_lifecycle_exclusive_blocking_if_managed(app, graph_id)?;
+    let graph_dir = existing_graph_dir(app, graph_id)?;
+    let documents_dir = crate::paths::documents_dir(&graph_dir);
+    let mut document_ids: Vec<String> = std::fs::read_dir(&documents_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().join("history").is_dir())
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    document_ids.sort();
+    let (mut dropped, mut unreadable, mut documents, mut orphans) = (0usize, 0usize, 0usize, 0usize);
+    let mut left: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for document_id in document_ids {
+        let _durability_guard = crate::cell_durability::write_guard();
+        let _history_guard = match acquire_document_history_mutation_lock(&graph_dir, &document_id) {
+            Ok(guard) => guard,
+            Err(error) => {
+                warnings.push(format!("the versions of {document_id} were not looked at: {error}"));
+                continue;
+            }
+        };
+        let mut store = match read_document_history_store(&graph_dir, graph_id, &document_id) {
+            Ok(store) => store,
+            Err(error) => {
+                warnings.push(format!("the versions of {document_id} were not looked at: {error}"));
+                continue;
+            }
+        };
+        let newest_automatic = store.latest_automatic_snapshot_id.clone();
+        let mut drop_ids: Vec<String> = Vec::new();
+        for snapshot in &store.snapshots {
+            let holds = match read_document_snapshot_payload(&graph_dir, &document_id, &snapshot.snapshot_id) {
+                Ok(payload) => {
+                    spec.is_match(&snapshot_text(&payload))
+                        || snapshot.label.as_deref().is_some_and(|label| spec.is_match(label))
+                }
+                Err(_) => {
+                    unreadable += 1;
+                    true
+                }
+            };
+            if !holds {
+                continue;
+            }
+            if still_holding.contains(&document_id) && newest_automatic.as_deref() == Some(snapshot.snapshot_id.as_str()) {
+                left.push(document_id.clone());
+                continue;
+            }
+            drop_ids.push(snapshot.snapshot_id.clone());
+        }
+        // A version file that no entry names is shown by nothing and is
+        // still on the disk. It is removed whatever it holds: left by a
+        // write that failed halfway, or by an index that was lost.
+        let named: std::collections::BTreeSet<String> = store
+            .snapshots
+            .iter()
+            .filter(|snapshot| !drop_ids.contains(&snapshot.snapshot_id))
+            .map(|snapshot| format!("{}.json", snapshot.snapshot_id))
+            .collect();
+        let remove_unnamed = |warnings: &mut Vec<String>| -> usize {
+            let mut removed = 0;
+            let Ok(entries) = std::fs::read_dir(document_history_snapshots_dir(&graph_dir, &document_id)) else {
+                return 0;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if named.contains(&name) {
+                    continue;
+                }
+                match std::fs::remove_file(entry.path()) {
+                    Ok(_) => removed += 1,
+                    Err(error) => warnings.push(format!("a version file of {document_id} could not be removed and may still hold the words: {error}")),
+                }
+            }
+            removed
+        };
+        if drop_ids.is_empty() {
+            orphans += remove_unnamed(&mut warnings);
+            continue;
+        }
+        store.snapshots.retain(|snapshot| !drop_ids.contains(&snapshot.snapshot_id));
+        store.total_count = store.total_count.saturating_sub(drop_ids.len() as u64);
+        if newest_automatic.as_ref().is_some_and(|id| drop_ids.contains(id)) {
+            // The next save of the document makes its newest version again.
+            store.latest_automatic_revision = None;
+            store.latest_automatic_snapshot_id = None;
+        }
+        // The index first, then the files: a file with no entry is found
+        // by nothing, an entry with no file would be a version that fails
+        // to open.
+        if let Err(error) = write_document_history_store(&graph_dir, &store) {
+            warnings.push(format!("the versions of {document_id} were not dropped: {error}"));
+            continue;
+        }
+        // The files of the dropped versions are among the unnamed now.
+        let removed = remove_unnamed(&mut warnings);
+        orphans += removed.saturating_sub(drop_ids.len());
+        dropped += drop_ids.len();
+        documents += 1;
+    }
+    Ok(serde_json::json!({
+        "versionsDropped": dropped,
+        "ofDocuments": documents,
+        "unreadableAmongThem": unreadable,
+        "strayVersionFilesRemoved": orphans,
+        "leftBecauseTheDocumentStillHoldsTheWord": left,
+        "warnings": warnings,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

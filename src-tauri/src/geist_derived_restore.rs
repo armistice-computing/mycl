@@ -99,13 +99,27 @@ pub(crate) fn prepare(
     manifest: &RestorePointManifest,
 ) -> AppResult<PreservedRestore> {
     let (bytes, snapshot) = read_workspace_bundle(graph_dir, &manifest.restore_point_id)?;
+    prepare_with(
+        graph_dir,
+        &manifest.graph_id,
+        manifest.documents.iter().map(|doc| doc.document_id.clone()),
+        bytes,
+        snapshot,
+    )
+}
+
+/// The same preparation for a workspace held anywhere: an older restore
+/// point keeps it as two files, an archive point inside its archive.
+pub(crate) fn prepare_with(
+    graph_dir: &Path,
+    graph_id: &str,
+    document_ids: impl Iterator<Item = String>,
+    bytes: Vec<u8>,
+    snapshot: Value,
+) -> AppResult<PreservedRestore> {
     // Workspace references cannot grant or remove derived status. Keep ordinary
     // restore bundles byte-identical, without imposing a new CRDT schema check.
-    let mut candidates: BTreeSet<String> = manifest
-        .documents
-        .iter()
-        .map(|doc| doc.document_id.clone())
-        .collect();
+    let mut candidates: BTreeSet<String> = document_ids.collect();
     collect_disk_ids(graph_dir, &mut candidates)?;
     let mut derived_ids = BTreeSet::new();
     for id in candidates {
@@ -219,7 +233,7 @@ pub(crate) fn prepare(
             }
         }
     }
-    let workspace_snapshot = materialize_workspace_snapshot_json(&manifest.graph_id, &target)
+    let workspace_snapshot = materialize_workspace_snapshot_json(graph_id, &target)
         .map_err(AppError::storage)?;
     let workspace_bytes = target
         .transact()

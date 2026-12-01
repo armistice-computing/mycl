@@ -323,7 +323,7 @@ fn normalize_payload_ids(kind: &str, payload: &mut serde_json::Value, enqueue_ti
             inject_order_if_absent(obj, enqueue_timestamp);
             inject_updated_at_if_absent(obj, enqueue_timestamp);
         }
-        "workspace.refreshWire" => {
+        "workspace.refreshWire" | "workspace.refreshWires" => {
             inject_updated_at_if_absent(obj, enqueue_timestamp);
         }
         "document.write" => {
@@ -332,7 +332,7 @@ fn normalize_payload_ids(kind: &str, payload: &mut serde_json::Value, enqueue_ti
             // how it knows a content write must not reorder an existing one.
             inject_updated_at_if_absent(obj, enqueue_timestamp);
         }
-        "document.editComment" => {
+        "document.editComment" | "block.replaceText" => {
             inject_updated_at_if_absent(obj, enqueue_timestamp);
         }
         "workspace.createWire" => {

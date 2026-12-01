@@ -21,6 +21,20 @@ use serde_json::{json, Map as JsonMap, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+
+// Only the opt-in synthetic creation fixture emits these phase timings.
+macro_rules! creation_phase {
+    ($graph:expr, $phase:expr, $body:expr) => {{
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        let result = $body;
+        #[cfg(test)]
+        if $graph.starts_with("creation-timing-") {
+            eprintln!("creation-phase graph={} phase={} us={}", $graph, $phase, started.elapsed().as_micros());
+        }
+        result
+    }};
+}
 #[cfg(feature = "desktop")]
 use tauri::Manager;
 use yrs::{
@@ -67,9 +81,9 @@ pub(crate) async fn apply_classified(
             // The executor already refuses a derived Geist view id before
             // this point (require_editable, terminal).
             refuse_uncreatable_document(&graph_dir, payload)?;
-            let value = commit_hot!(update_workspace_doc_checked(&room, |_doc, txn| {
+            let value = creation_phase!(&graph_id, "hot-workspace", commit_hot!(update_workspace_doc_checked(&room, |_doc, txn| {
                 write_workspace_document(txn, payload)
-            }));
+            })));
             let document_id = value
                 .get("documentId")
                 .and_then(Value::as_str)
@@ -91,14 +105,14 @@ pub(crate) async fn apply_classified(
             // manifest/persistence tail. A body is never inferred from an
             // arbitrary WebSocket map edit; only this explicit queued command
             // crosses the namespace/body boundary.
-            crate::document_service::create_document_with_lease(
+            creation_phase!(&graph_id, "provision-document", crate::document_service::create_document_with_lease(
                 app.clone(),
                 crate::document_types::CreateDocumentInput {
                     graph_id: graph_id.clone(),
                     document_id: Some(document_id),
                     title,
                 },
-            )?;
+            ))?;
             value
         }
         "workspace.updateDocument" => {
@@ -412,6 +426,44 @@ pub(crate) async fn apply_classified(
                 }));
             create_hosted_wire_response(&graph_id, &wire_id, &data)
         }
+        "workspace.refreshWires" => {
+            let value = object_payload(payload);
+            let updated_at_ms = finite_number(value.get("updatedAt")).ok_or_else(|| {
+                "workspace.refreshWires: updatedAt is required — normalize_payload_ids must inject it from enqueueTimestamp"
+                    .to_string()
+            })?;
+            // Absent: every wire of the graph. A list: the wires with an end
+            // in one of those documents.
+            let only: Option<std::collections::BTreeSet<String>> =
+                pick(&value, &["documentIds", "document_ids"])
+                    .and_then(Value::as_array)
+                    .map(|list| list.iter().filter_map(|id| string_value(Some(id))).collect());
+            // Three steps, so the workspace document is not held while files
+            // are read: list the ends, read the records, write what differs.
+            let ends = {
+                let (graph_id, only) = (graph_id.clone(), only.clone());
+                room.with_doc(move |doc| {
+                    use yrs::Transact;
+                    wire_ends_in_doc(&doc.transact(), &graph_id, only.as_ref())
+                })
+                .await
+            };
+            let previews = {
+                let graph_dir = graph_dir.clone();
+                tokio::task::spawn_blocking(move || read_wire_previews(&graph_dir, ends))
+                    .await
+                    .map_err(|error| format!("workspace.refreshWires: reading documents failed: {error}"))?
+            };
+            commit_hot!(update_workspace_doc_checked(&room, |_doc, txn| {
+                Ok(refresh_workspace_wires_in_doc(
+                    txn,
+                    &graph_id,
+                    only.as_ref(),
+                    &previews,
+                    updated_at_ms,
+                ))
+            }))
+        }
         "workspace.deleteWire" => {
             let value = object_payload(payload);
             let wire_id = string_value(pick(&value, &["wireId", "wire_id", "id"]))
@@ -588,9 +640,9 @@ pub(crate) async fn persist_workspace(
     if !room.needs_projection_flush() {
         return Ok(false);
     }
-    let (projection_epoch, snapshot) = materialize_workspace(room, graph_id).await?;
-    persist_materialized_workspace(graph_id, graph_dir, &snapshot)?;
-    sync_workspace_document_titles(app, graph_id, graph_dir, &snapshot, operation_id).await?;
+    let (projection_epoch, snapshot) = creation_phase!(graph_id, "snapshot", materialize_workspace(room, graph_id).await)?;
+    creation_phase!(graph_id, "snapshot-rdf-persist", persist_materialized_workspace(graph_id, graph_dir, &snapshot))?;
+    creation_phase!(graph_id, "title-sweep", sync_workspace_document_titles(app, graph_id, graph_dir, &snapshot, operation_id).await)?;
     room.mark_projection_persisted(projection_epoch);
     Ok(true)
 }
@@ -746,7 +798,9 @@ async fn sync_workspace_document_titles(
                 "tombstoned recreation title mismatch for {document_id}"
             ));
         }
-        let record = crate::document_record_store::read_document_record(graph_dir, &manifest)?;
+        // Comparing titles is not a history-integrity sweep. Sidecar I/O
+        // failures belong to content reads or the actual repair below.
+        let record = crate::document_record_store::read_document_record_cold(graph_dir, &manifest)?;
         if record.title == title {
             continue;
         }
@@ -775,6 +829,9 @@ async fn sync_workspace_document_titles(
             .await?;
             continue;
         }
+        // The save path round-trips the CRDT payload. Hydrate only a real
+        // mismatch, never every document merely to compare its title.
+        let record = crate::document_record_store::read_document_record(graph_dir, &manifest)?;
         super::document_ops::sync_cold_document_title(app, &record, title, operation_id)?;
     }
     warn_stray_workspace_rows_once(graph_id, &stray_row_ids);
@@ -2504,6 +2561,171 @@ fn refresh_workspace_wire_in_doc(
     Ok(wire_snapshot_data(&*txn, &wire_map))
 }
 
+/// One end of a wire: a document and, when the wire is on a block, the block.
+type WireEnd = (String, Option<String>);
+
+/// What the documents say now, read ahead of a refresh: the words for each
+/// wire end, and each document's title as its record has it.
+#[derive(Default)]
+struct WirePreviews {
+    snippets: HashMap<WireEnd, Option<String>>,
+    record_titles: HashMap<String, Option<String>>,
+}
+
+/// Whether a wire is one a refresh was asked about.
+fn wire_in_refresh_scope(
+    only: Option<&std::collections::BTreeSet<String>>,
+    source_document_id: Option<&String>,
+    target_document_id: Option<&String>,
+    target_here: bool,
+) -> bool {
+    match only {
+        None => true,
+        Some(only) => {
+            source_document_id.is_some_and(|id| only.contains(id))
+                || (target_here && target_document_id.is_some_and(|id| only.contains(id)))
+        }
+    }
+}
+
+/// The document ends of the wires a refresh will touch. Read only.
+fn wire_ends_in_doc<T: ReadTxn>(
+    txn: &T,
+    graph_id: &str,
+    only: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<WireEnd> {
+    let Some(wires) = txn.get_map("wires") else {
+        return Vec::new();
+    };
+    let mut ends = std::collections::BTreeSet::new();
+    for (_, value) in wires.iter(txn) {
+        let Out::YMap(wire_map) = value else { continue };
+        let source_document_id = map_string(txn, &wire_map, "sourceDocumentId");
+        let target_document_id = map_string(txn, &wire_map, "targetDocumentId");
+        let target_here = map_string(txn, &wire_map, "targetGraphId")
+            .is_none_or(|target_graph_id| target_graph_id == graph_id);
+        if !wire_in_refresh_scope(only, source_document_id.as_ref(), target_document_id.as_ref(), target_here) {
+            continue;
+        }
+        if let Some(source_id) = source_document_id {
+            ends.insert((source_id, map_string(txn, &wire_map, "sourceBlockId")));
+        }
+        if let (true, Some(target_id)) = (target_here, target_document_id) {
+            ends.insert((target_id, map_string(txn, &wire_map, "targetBlockId")));
+        }
+    }
+    ends.into_iter().collect()
+}
+
+/// Read each needed document record once and keep only the words the wires
+/// need. A record can be many megabytes (it carries the document's whole
+/// state), so no record is held after its words are taken.
+fn read_wire_previews(graph_dir: &Path, ends: Vec<WireEnd>) -> WirePreviews {
+    let mut by_document: std::collections::BTreeMap<String, Vec<Option<String>>> =
+        std::collections::BTreeMap::new();
+    for (document_id, block_id) in ends {
+        by_document.entry(document_id).or_default().push(block_id);
+    }
+    let mut previews = WirePreviews::default();
+    for (document_id, block_ids) in by_document {
+        let record = document_record_json(graph_dir, &document_id);
+        previews.record_titles.insert(
+            document_id.clone(),
+            record.as_ref().and_then(|record| string_value(record.get("title"))),
+        );
+        for block_id in block_ids {
+            let snippet = record
+                .as_ref()
+                .and_then(|record| snippet_from_record(record, block_id.as_deref()));
+            previews.snippets.insert((document_id.clone(), block_id), snippet);
+        }
+    }
+    previews
+}
+
+/// Bring the stored title and words of many wires up to date in one
+/// transaction: every wire, or the wires with an end in one of `only`.
+///
+/// A wire keeps a copy of each end's title and first 240 characters, taken
+/// when the wire was made. A later edit of the block does not touch the copy,
+/// so the copy can hold words the document no longer has. Only a value that
+/// differs is written, so a refresh of a graph that is already current
+/// changes nothing and sends nothing to connected windows. No file is read
+/// here: the words come from `previews`, read before the transaction. A wire
+/// end that `previews` does not hold (a wire made in between) is left as it is.
+fn refresh_workspace_wires_in_doc(
+    txn: &mut TransactionMut<'_>,
+    graph_id: &str,
+    only: Option<&std::collections::BTreeSet<String>>,
+    previews: &WirePreviews,
+    updated_at_ms: f64,
+) -> Value {
+    let wires = txn.get_or_insert_map("wires");
+    let wire_maps: Vec<MapRef> = wires
+        .iter(&*txn)
+        .filter_map(|(_, value)| match value {
+            Out::YMap(map) => Some(map),
+            _ => None,
+        })
+        .collect();
+    // A title comes from the workspace's own list first, as in the refresh of
+    // one wire, and from the document's record when the list has none.
+    let title = |txn: &TransactionMut<'_>, document_id: &str| -> Option<String> {
+        if let Some(documents) = txn.get_map("documents") {
+            if let Some(Out::YMap(document_map)) = documents.get(txn, document_id) {
+                if let Some(title) = map_string(txn, &document_map, "title") {
+                    return Some(title);
+                }
+            }
+        }
+        previews.record_titles.get(document_id).cloned().flatten()
+    };
+    let (mut examined, mut changed) = (0usize, 0usize);
+    for wire_map in &wire_maps {
+        let source_document_id = map_string(&*txn, wire_map, "sourceDocumentId");
+        let target_document_id = map_string(&*txn, wire_map, "targetDocumentId");
+        let target_artifact_id = map_string(&*txn, wire_map, "targetArtifactId");
+        let target_here = map_string(&*txn, wire_map, "targetGraphId")
+            .is_none_or(|target_graph_id| target_graph_id == graph_id);
+        if !wire_in_refresh_scope(only, source_document_id.as_ref(), target_document_id.as_ref(), target_here) {
+            continue;
+        }
+        examined += 1;
+        let mut fresh: Vec<(&str, Option<String>)> = Vec::new();
+        if let Some(source_id) = source_document_id {
+            let end = (source_id, map_string(&*txn, wire_map, "sourceBlockId"));
+            if let Some(snippet) = previews.snippets.get(&end) {
+                fresh.push(("sourceTitle", title(&*txn, &end.0)));
+                fresh.push(("sourceSnippet", snippet.clone()));
+            }
+        }
+        if target_here {
+            if let Some(target_id) = target_document_id {
+                let end = (target_id, map_string(&*txn, wire_map, "targetBlockId"));
+                if let Some(snippet) = previews.snippets.get(&end) {
+                    fresh.push(("targetTitle", title(&*txn, &end.0)));
+                    fresh.push(("targetSnippet", snippet.clone()));
+                }
+            } else if let Some(artifact_id) = target_artifact_id.as_deref() {
+                fresh.push(("targetTitle", lookup_artifact_title(&*txn, artifact_id)));
+                fresh.push(("targetSnippet", None));
+            }
+        }
+        let mut wire_changed = false;
+        for (key, value) in fresh {
+            if map_string(&*txn, wire_map, key) != value {
+                wire_map.insert(txn, key, opt_string_any(value));
+                wire_changed = true;
+            }
+        }
+        if wire_changed {
+            wire_map.insert(txn, "snapshotAt", epoch_ms_to_iso(updated_at_ms).as_str());
+            changed += 1;
+        }
+    }
+    json!({ "wiresExamined": examined, "wiresChanged": changed })
+}
+
 /// Port of wireSnapshotData (native-local-runtime.ts:2007).
 fn wire_snapshot_data<T: ReadTxn>(txn: &T, wire_map: &MapRef) -> Value {
     let mut data = JsonMap::new();
@@ -2602,7 +2824,12 @@ fn lookup_artifact_title<T: ReadTxn>(txn: &T, artifact_id: &str) -> Option<Strin
 /// Port of documentSnippet (native-local-runtime.ts:1964), reading the
 /// document.json record (the runtime's in-memory record cache equivalent).
 fn document_snippet(graph_dir: &Path, document_id: &str, block_id: Option<&str>) -> Option<String> {
-    let record = document_record_json(graph_dir, document_id)?;
+    snippet_from_record(&document_record_json(graph_dir, document_id)?, block_id)
+}
+
+/// The words a wire keeps for one end: the block's first 240 characters, or
+/// the document's first text when the wire names no block or the block is gone.
+fn snippet_from_record(record: &Value, block_id: Option<&str>) -> Option<String> {
     let empty: Vec<Value> = Vec::new();
     let blocks = record
         .get("blocks")

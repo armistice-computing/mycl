@@ -549,7 +549,7 @@ fn geist_derived_song_archive_republishes_into_subscribed_room() {
 fn geist_derived_memory_archive_publisher_updates_same_room() {
     isolated(|app, graph_dir| {
         let id = "geist-memory-archive-isolated";
-        let mut memories = vec![crate::geist_memory_store::LocalMemoryRecord {
+        let mut memories = vec![crate::geist_memory_store::LocalMemoryRecord { edited_at: None, edited_by: None,
             anchors: Vec::new(),
             number: 1,
             block_id: "memory-one".into(),
@@ -567,7 +567,7 @@ fn geist_derived_memory_archive_publisher_updates_same_room() {
         let stale_record = record(graph_dir, id);
         let client = client_from_state(&stale_state);
         let mut updates = room.subscribe_updates_for_test();
-        memories.push(crate::geist_memory_store::LocalMemoryRecord {
+        memories.push(crate::geist_memory_store::LocalMemoryRecord { edited_at: None, edited_by: None,
             anchors: Vec::new(),
             number: 2,
             block_id: "memory-two".into(),

@@ -2029,9 +2029,38 @@ mod harness_tests {
                 bare.is_subset(&new_set),
                 "FRESH: the NEW MO is the FIRST path to emit the 10 bare-subject triples"
             );
+            // When this harness was written the real save wrote none of the
+            // bare-subject triples, and this asserted that the two sets were
+            // disjoint. Since then the real save writes the ones that come
+            // from the stored record (FS_SOURCED_PREDICATES: where the
+            // document is kept, and its chronicle), and still not the two
+            // content triples and the triple count, which only this reconcile
+            // writes. The old assertion failed from then on: for weeks it was
+            // one of two "known" failures, and its panic poisoned a lock that
+            // nine other tests take. What holds, and is asserted:
+            let mut record_sourced = BTreeSet::new();
+            let mut content_sourced = BTreeSet::new();
+            for triple in bare.iter() {
+                let predicate: &str = triple.1.as_ref();
+                let from_record = crate::rdf_document_tree::FS_SOURCED_PREDICATES
+                    .iter()
+                    .any(|name| predicate.ends_with(&format!("#{name}")));
+                if from_record {
+                    record_sourced.insert(triple.clone());
+                } else {
+                    content_sourced.insert(triple.clone());
+                }
+            }
             assert!(
-                bare.is_disjoint(&old_set),
-                "the 10 bare-subject triples are absent from the real OLD footprint"
+                record_sourced.is_subset(&old_set),
+                "the real save writes the record-sourced bare triples; missing from disk: {:?}",
+                record_sourced.difference(&old_set).collect::<Vec<_>>()
+            );
+            assert_eq!(content_sourced.len(), 3, "body, tiptapXml and rdfTripleCount: {content_sourced:?}");
+            assert!(
+                content_sourced.is_disjoint(&old_set),
+                "only this reconcile writes the content triples and the count; the real save wrote: {:?}",
+                content_sourced.intersection(&old_set).collect::<Vec<_>>()
             );
             let mut expected = old_set.clone();
             expected.extend(bare.iter().cloned());

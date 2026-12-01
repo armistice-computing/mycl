@@ -39,6 +39,13 @@ pub(super) async fn mcp_local_make_document_editable(
         .ok_or_else(|| "document_id is required".to_string())?;
     let graph_dir = crate::graph_paths::existing_graph_dir(&app, &graph_id)?;
     crate::geist_derived_view::require_editable(&graph_dir, &document_id)?;
+    let editable = match arguments.get("editable") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "editable must be a boolean".to_string())?,
+        None => true,
+    };
+    let read_only = !editable;
     let value = enqueue_crdt_operation(
         app.clone(),
         EnqueueCrdtOperationInput {
@@ -47,7 +54,7 @@ pub(super) async fn mcp_local_make_document_editable(
             document_id: Some(document_id.clone()),
             payload: serde_json::json!({
                 "documentId": document_id,
-                "readOnly": false,
+                "readOnly": read_only,
             }),
         },
     )
@@ -59,7 +66,8 @@ pub(super) async fn mcp_local_make_document_editable(
         "graphId": graph_id,
         "document_id": document_id.clone(),
         "documentId": document_id,
-        "readOnly": false,
+        "readOnly": read_only,
+        "editable": editable,
         "value": value,
     }))
 }

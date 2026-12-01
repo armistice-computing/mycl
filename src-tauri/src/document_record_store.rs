@@ -229,6 +229,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "synthetic reader timing; run explicitly with --ignored --nocapture"]
+    fn title_sweep_reader_timing() {
+        use std::{hint::black_box, time::Instant};
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(temp_graph_dir("title-sweep-timing"));
+        let graph_dir = &fixture.0;
+        let count = 64;
+        let manifests: Vec<_> = (0..count)
+            .map(|i| {
+                let document = test_document(graph_dir, &format!("doc-{i}"));
+                write_manifest_only(graph_dir, &document).unwrap()
+            })
+            .collect();
+        for size in [0, 64 * 1024, 1024 * 1024] {
+            // These readers do not decode CRDT updates: opaque bytes isolate
+            // sidecar I/O and encoding, not Y.Doc hydration or editor cost.
+            let bytes = vec![42u8; size];
+            for i in 0..count {
+                let state = document_ydoc_state_path(graph_dir, &format!("doc-{i}"));
+                fs::create_dir_all(state.parent().unwrap()).unwrap();
+                fs::write(state, &bytes).unwrap();
+            }
+            for round in 0..6 {
+                // Alternate order so one reader does not always get the
+                // filesystem cache warmed by the other. Report, never assert
+                // wall-clock ratios; this is a warm local microbenchmark.
+                for cold in if round % 2 == 0 { [false, true] } else { [true, false] } {
+                    let start = Instant::now();
+                    let mut payload_bytes = 0;
+                    for manifest in &manifests {
+                        let record = if cold {
+                            read_document_record_cold(graph_dir, manifest)
+                        } else {
+                            read_document_record(graph_dir, manifest)
+                        }.unwrap();
+                        assert_eq!(record.title, "Document A");
+                        payload_bytes += record.ydoc_update_base64.len();
+                        black_box(record);
+                    }
+                    if cold { assert_eq!(payload_bytes, 0); }
+                    eprintln!("title-reader count={count} sidecar_bytes={size} round={round} cold={cold} elapsed_us={} payload_bytes={payload_bytes}", start.elapsed().as_micros());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn read_document_record_prefers_sidecar_ydoc_state() {
         let graph_dir = temp_graph_dir("sophia-document-sidecar");
         let document_id = "doc-a";

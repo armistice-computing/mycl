@@ -41,7 +41,7 @@ fn label(arguments: &serde_json::Value, key: &str) -> Result<Option<String>, Str
     Ok(Some(text).filter(|text| !text.is_empty()))
 }
 
-fn project_diary(app: &AppHandle, graph_dir: &std::path::Path, store: &LocalDiaryStore) -> Result<(), String> {
+pub(crate) fn project_diary(app: &AppHandle, graph_dir: &std::path::Path, store: &LocalDiaryStore) -> Result<(), String> {
     let document_id =
         crate::legacy_geist_import::projection_document_id(graph_dir, &diary_doc_id(&store.agent))?;
     write_geist_projection_document(
@@ -107,6 +107,8 @@ pub(super) fn mcp_local_diary(
         anchors,
         clock,
         model,
+        edited_at: None,
+        edited_by: None,
     };
     store.entries.push(entry.clone());
     store.next_number = next;

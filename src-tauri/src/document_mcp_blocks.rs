@@ -70,10 +70,13 @@ pub(super) async fn mcp_local_read_blocks(
     let format = mcp_arg_string(arguments, &["format"]).unwrap_or_else(|| "markdown".to_string());
 
     let mut start = if let Some(block_id) = mcp_arg_string(arguments, &["blockId", "block_id"]) {
+        // An id the document does not have is an error, as in get_block.
+        // Starting at the first block instead handed the reader other text
+        // without a word. (Upstream gardend 524c824.)
         blocks
             .iter()
             .position(|block| block.id == block_id)
-            .unwrap_or(0)
+            .ok_or_else(|| format!("block {block_id} not found in document {document_id}"))?
     } else {
         let offset = mcp_arg_isize(arguments, &["offset"], 0);
         if offset < 0 {
@@ -241,4 +244,12 @@ pub(super) async fn mcp_local_query_blocks(
         }),
         stamp,
     ))
+}
+
+#[cfg(test)]
+pub(crate) async fn mcp_local_read_blocks_for_tests(
+    app: AppHandle,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    mcp_local_read_blocks(app, arguments).await
 }

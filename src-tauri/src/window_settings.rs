@@ -1,16 +1,65 @@
 use crate::{
     profile_paths::profile_dir,
-    window_geometry::{DisplayBounds, WindowGeometry, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH},
+    window_geometry::{
+        checked_app_path, DisplayBounds, WindowGeometry, FULL_WINDOW_PREFIX, MAIN_WINDOW_LABEL,
+        NOTE_WINDOW_PREFIX,
+        WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
+    },
     storage::{create_dir_all, read_json, write_json},
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{App, AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-const MAIN_WINDOW_LABEL: &str = "main";
 const WINDOW_TITLE: &str = "Mycl";
 const WINDOW_WIDTH: f64 = 1180.0;
 const WINDOW_HEIGHT: f64 = 760.0;
+
+const NOTE_WIDTH: f64 = 560.0;
+const NOTE_HEIGHT: f64 = 640.0;
+const NOTE_MIN_WIDTH: f64 = 360.0;
+const NOTE_MIN_HEIGHT: f64 = 320.0;
+/// How far down and right of the calling window a new window opens.
+const CASCADE_OFFSET: f64 = 28.0;
+
+static NEXT_WINDOW_NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// The label of the window that last gained focus. The menu bar belongs to
+/// that window: a menu click goes to it, and only it may replace the menu.
+static FOCUSED_WINDOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The script that sets the runtime-mode globals, kept for windows opened
+/// after startup. Set once the mode is known.
+static RUNTIME_GLOBALS_SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn remember_runtime_globals_script(script: String) {
+    let _ = RUNTIME_GLOBALS_SCRIPT.set(script);
+}
+
+fn note_window_focus(label: &str) {
+    if let Ok(mut focused) = FOCUSED_WINDOW.lock() {
+        *focused = Some(label.to_string());
+    }
+}
+
+fn forget_window_focus(label: &str) {
+    if let Ok(mut focused) = FOCUSED_WINDOW.lock() {
+        if focused.as_deref() == Some(label) {
+            *focused = None;
+        }
+    }
+}
+
+/// The window the menu bar acts on: the one that last gained focus, if it is
+/// still open, and the main window otherwise.
+pub(crate) fn menu_window_label<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
+    FOCUSED_WINDOW
+        .lock()
+        .ok()
+        .and_then(|focused| focused.clone())
+        .filter(|label| app.get_webview_window(label).is_some())
+        .unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string())
+}
 
 /// Where the window controls sit in the `Minimal` title bar, in points from
 /// the window's top-left corner: x is the close button's left edge, y the
@@ -76,6 +125,10 @@ pub(crate) struct WindowSettings {
     /// Where the window was when it was last closed or the app last quit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) geometry: Option<WindowGeometry>,
+    /// The system-wide key that makes a quick note, as Tauri writes it
+    /// ("Control+Alt+N"). Absent means off, which is how it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quick_note_shortcut: Option<String>,
 }
 
 /// Legacy on-disk shape from the original boolean toggle, migrated forward.
@@ -107,6 +160,7 @@ pub(crate) fn read_window_settings(app: &AppHandle) -> Result<WindowSettings, St
             },
             disable_compositing: false,
             geometry: None,
+            quick_note_shortcut: None,
         });
     }
     Ok(WindowSettings::default())
@@ -121,7 +175,7 @@ pub(crate) fn configure_compositing(settings: &WindowSettings) {
     let _ = settings;
 }
 
-fn write_window_settings(app: &AppHandle, settings: &WindowSettings) -> Result<(), String> {
+pub(crate) fn write_window_settings(app: &AppHandle, settings: &WindowSettings) -> Result<(), String> {
     let dir = profile_dir(app)?;
     create_dir_all(&dir)?;
     write_json(&window_settings_path(app)?, settings).map_err(Into::into)
@@ -141,39 +195,13 @@ pub(crate) fn build_main_window(app: &App, settings: &WindowSettings) -> Result<
         enable_continuous_spellcheck();
         keep_node_awake_while_hidden();
     }
-    let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::default())
-        .title(WINDOW_TITLE)
-        .min_inner_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
-        .resizable(true)
-        // Tauri's own drop handler takes a Finder drop before the page sees
-        // it. The page handles drops itself (import, attach, block drag).
-        .disable_drag_drop_handler()
-        // A file dropped on a part of the page that does not take drops is
-        // WebKit's to handle, and WebKit opens it in place of the app.
-        .on_navigation(|url| url.scheme() != "file")
-        .decorations(mode.decorations());
+    let builder = shell_window_builder(app, MAIN_WINDOW_LABEL, WebviewUrl::default(), mode)
+        .min_inner_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT);
     let builder = match geometry {
         Some(geometry) => builder
             .inner_size(geometry.width, geometry.height)
             .position(geometry.x, geometry.y),
         None => builder.inner_size(WINDOW_WIDTH, WINDOW_HEIGHT),
-    };
-
-    #[cfg(target_os = "macos")]
-    let builder = {
-        use tauri::TitleBarStyle;
-
-        if mode.overlay_title_bar() {
-            builder
-                .title_bar_style(TitleBarStyle::Overlay)
-                .hidden_title(true)
-                .traffic_light_position(tauri::LogicalPosition::new(
-                    TRAFFIC_LIGHTS.0,
-                    TRAFFIC_LIGHTS.1,
-                ))
-        } else {
-            builder.title_bar_style(TitleBarStyle::Visible)
-        }
     };
 
     let window = builder
@@ -191,6 +219,7 @@ pub(crate) fn build_main_window(app: &App, settings: &WindowSettings) -> Result<
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
             note_window_geometry(&handle);
         }
+        tauri::WindowEvent::Focused(true) => note_window_focus(MAIN_WINDOW_LABEL),
         tauri::WindowEvent::CloseRequested { api, .. } => {
             note_window_geometry(&handle);
             save_window_geometry(&handle);
@@ -206,12 +235,162 @@ pub(crate) fn build_main_window(app: &App, settings: &WindowSettings) -> Result<
                         log::warn!("window: could not hide on close: {error}");
                     }
                 }
+            } else {
+                // Elsewhere the main window closing ends the node, so the
+                // other windows go with it: none can outlive its node.
+                for (label, other) in handle.webview_windows() {
+                    if label != MAIN_WINDOW_LABEL {
+                        let _ = other.close();
+                    }
+                }
             }
         }
         _ => {}
     });
 
     Ok(())
+}
+
+/// What every window of the app shares: the title, the page's own drop and
+/// navigation rules, and the title-bar style.
+fn shell_window_builder<'a, M: Manager<tauri::Wry>>(
+    manager: &'a M,
+    label: &str,
+    url: WebviewUrl,
+    mode: TitleBarMode,
+) -> WebviewWindowBuilder<'a, tauri::Wry, M> {
+    let builder = WebviewWindowBuilder::new(manager, label, url)
+        .title(WINDOW_TITLE)
+        .resizable(true)
+        // Tauri's own drop handler takes a Finder drop before the page sees
+        // it. The page handles drops itself (import, attach, block drag).
+        .disable_drag_drop_handler()
+        // A file dropped on a part of the page that does not take drops is
+        // WebKit's to handle, and WebKit opens it in place of the app.
+        .on_navigation(|url| url.scheme() != "file")
+        .decorations(mode.decorations());
+
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use tauri::TitleBarStyle;
+
+        if mode.overlay_title_bar() {
+            builder
+                .title_bar_style(TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(
+                    TRAFFIC_LIGHTS.0,
+                    TRAFFIC_LIGHTS.1,
+                ))
+        } else {
+            builder.title_bar_style(TitleBarStyle::Visible)
+        }
+    };
+    builder
+}
+
+/// Which window `open_window` makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WindowKind {
+    /// A second whole window, the size of the main one.
+    Full,
+    /// A small window for one note.
+    Note,
+}
+
+/// Open another window of the app on `path`, a path inside the app that the
+/// page builds. Returns the new window's label. The window is placed a little
+/// down and right of the calling window. It closes for real when closed; only
+/// the main window stays behind hidden, and only its place is remembered.
+///
+/// Async: a synchronous command runs on the main thread, where building a
+/// window from inside a command can deadlock.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn open_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    kind: WindowKind,
+    path: String,
+) -> Result<String, String> {
+    open_app_window(&app, kind, &path, Some(&window))
+}
+
+/// Open another window of the app on `path`. `near` is the window it is
+/// placed beside; with none (a press of the system-wide key, from another
+/// app) the system places it.
+pub(crate) fn open_app_window(
+    app: &AppHandle,
+    kind: WindowKind,
+    path: &str,
+    near: Option<&WebviewWindow>,
+) -> Result<String, String> {
+    let app_path = checked_app_path(path)?;
+    let number = NEXT_WINDOW_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (prefix, width, height, min_width, min_height) = match kind {
+        WindowKind::Full => (
+            FULL_WINDOW_PREFIX,
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            WINDOW_MIN_WIDTH,
+            WINDOW_MIN_HEIGHT,
+        ),
+        WindowKind::Note => (
+            NOTE_WINDOW_PREFIX,
+            NOTE_WIDTH,
+            NOTE_HEIGHT,
+            NOTE_MIN_WIDTH,
+            NOTE_MIN_HEIGHT,
+        ),
+    };
+    let label = format!("{prefix}{number}");
+    let mode = read_window_settings(app)?.title_bar;
+    let mut builder = shell_window_builder(app, &label, WebviewUrl::App(app_path), mode)
+        .min_inner_size(min_width, min_height)
+        .inner_size(width, height);
+    if let Some(script) = RUNTIME_GLOBALS_SCRIPT.get() {
+        builder = builder.initialization_script(script);
+    }
+    // The page names its window (a note window takes its document's name).
+    // The native title is what the Window menu, Mission Control and the
+    // Dock's window list show. The main window keeps the app's name.
+    builder = builder.on_document_title_changed(|window, title| {
+        let title = title.trim();
+        let title = if title.is_empty() { WINDOW_TITLE } else { title };
+        if let Err(error) = window.set_title(title) {
+            log::warn!("window: title not set on {}: {error}", window.label());
+        }
+    });
+    if let Some((Ok(position), Ok(scale))) =
+        near.map(|window| (window.inner_position(), window.scale_factor()))
+    {
+        let position = position.to_logical::<f64>(scale);
+        builder = builder.position(position.x + CASCADE_OFFSET, position.y + CASCADE_OFFSET);
+    }
+    let opened = builder
+        .build()
+        .map_err(|error| format!("open_window: build {label}: {error}"))?;
+
+    #[cfg(target_os = "macos")]
+    lift_webkit_60fps_cap(&opened);
+
+    let event_label = label.clone();
+    opened.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(true) => note_window_focus(&event_label),
+        tauri::WindowEvent::Destroyed => forget_window_focus(&event_label),
+        _ => {}
+    });
+    // A new window takes focus as it opens, and its first menu spec can
+    // arrive before the focus event does.
+    note_window_focus(&label);
+    log::info!("window: opened {label}");
+    Ok(label)
+}
+
+/// Whether the main window is on screen (not hidden by a close).
+pub(crate) fn main_window_is_hidden(app: &AppHandle) -> bool {
+    app.get_webview_window(MAIN_WINDOW_LABEL)
+        .is_some_and(|window| !window.is_visible().unwrap_or(true))
 }
 
 /// Bring the hidden main window back (a Dock click on macOS).
@@ -544,13 +723,18 @@ pub(crate) fn set_window_appearance(app: AppHandle, mode: TitleBarMode) -> Resul
     let mut settings = read_window_settings(&app)?;
     settings.title_bar = mode;
     write_window_settings(&app, &settings)?;
-    let window = app
-        .get_webview_window(MAIN_WINDOW_LABEL)
-        .ok_or_else(|| "main webview window not found".to_string())?;
-    apply_title_bar_mode(&window, mode)
+    // The setting is the app's, so every open window takes it.
+    let mut first_error = None;
+    for (label, window) in app.webview_windows() {
+        if let Err(error) = apply_title_bar_mode(&window, mode) {
+            log::warn!("window: title-bar mode not applied to {label}: {error}");
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
-/// Start dragging the main window, for the frontend's own drag region.
+/// Start dragging the calling window, for the frontend's own drag region.
 ///
 /// In the `Minimal` title-bar mode the web content covers the title-bar strip,
 /// so the window moves only when the page asks. Tauri's `data-tauri-drag-region`
@@ -559,20 +743,14 @@ pub(crate) fn set_window_appearance(app: AppHandle, mode: TitleBarMode) -> Resul
 /// top bar decides what is empty bar space and calls this. An app command, so
 /// the default capability keeps its no-core-window-permissions rule.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub(crate) fn start_window_drag(app: AppHandle) -> Result<(), String> {
-    let window = app
-        .get_webview_window(MAIN_WINDOW_LABEL)
-        .ok_or_else(|| "main webview window not found".to_string())?;
+pub(crate) fn start_window_drag(window: WebviewWindow) -> Result<(), String> {
     window.start_dragging().map_err(|error| format!("start dragging: {error}"))
 }
 
 /// Double-click on the drag region: zoom (maximize) or restore, as a native
 /// title bar does.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub(crate) fn toggle_window_maximize(app: AppHandle) -> Result<(), String> {
-    let window = app
-        .get_webview_window(MAIN_WINDOW_LABEL)
-        .ok_or_else(|| "main webview window not found".to_string())?;
+pub(crate) fn toggle_window_maximize(window: WebviewWindow) -> Result<(), String> {
     let maximized = window.is_maximized().map_err(|error| format!("read maximized: {error}"))?;
     if maximized {
         window.unmaximize().map_err(|error| format!("unmaximize: {error}"))

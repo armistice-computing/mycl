@@ -22,6 +22,10 @@ struct SearchDocument {
     document_id: String,
     graph_id: String,
     title: String,
+    /// The saved revision. A preview hands it to the caller, who sends it
+    /// back as the revision an apply expects.
+    #[serde(default)]
+    revision: u64,
     body: String,
     created_at: String,
     updated_at: String,
@@ -50,7 +54,7 @@ fn read_search_document(graph_dir: &Path, path: &Path) -> Result<DocumentRecord,
         updated_at: record.updated_at,
         blocks: record.blocks,
         rdf_triple_count: record.rdf_triple_count,
-        revision: 0,
+        revision: record.revision,
         origin: String::new(),
         provider_id: String::new(),
         local_path: String::new(),

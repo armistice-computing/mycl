@@ -12,14 +12,56 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub(crate) fn vault_source_kinds(app: AppHandle, window: WebviewWindow) -> Result<Value, String> {
+    require_main(&window)?;
+    Ok(
+        if cfg!(any(target_os = "macos", target_os = "linux"))
+            && app.state::<Arc<VaultRuntime>>().store().is_ok()
+        {
+            json!({"kinds":["folder","zip","trello","onenote-folder","onenote-section"]})
+        } else {
+            json!({"kinds":[]})
+        },
+    )
+}
+
+#[tauri::command]
 pub(crate) async fn select_vault_source(
     app: AppHandle,
     window: WebviewWindow,
     graph_id: String,
     kind: String,
+) -> Result<Value, crate::vault_ui::Error> {
+    crate::vault_ui::require_window(window.label())?;
+    let parsed = vault_selection::kind(&kind).map_err(|_| crate::vault_ui::Error {
+        code: "unsupported_format",
+        message: "Choose a supported import format.".into(),
+    })?;
+    select_source(app, window, graph_id, parsed).await.map_err(|error| {
+        // Never expose native paths or raw OS/parser errors to the webview.
+        let (code, message) = if error.contains("timed out") {
+            ("expired", "The chooser timed out. Close it and choose the source again.")
+        } else if error.contains("busy") || error.contains("already") {
+            ("busy", "Another import or chooser is active. Finish it before choosing again.")
+        } else if error.contains("hard link") {
+            ("source_unavailable", "Choose an independent copy of the file, not a hard link.")
+        } else if error.contains("source kind mismatch") {
+            ("unsupported_format", "The selected item does not match this import. Choose the requested file or folder.")
+        } else if error.contains("graph changed") {
+            ("stale_source", "The active graph changed. Choose the source again.")
+        } else {
+            ("source_unavailable", "Cannot capture this source. Choose a readable local file or folder outside the Mycl profile.")
+        };
+        crate::vault_ui::Error { code, message: message.into() }
+    })
+}
+
+async fn select_source(
+    app: AppHandle,
+    window: WebviewWindow,
+    graph_id: String,
+    kind: crate::vault_capture::SourceKind,
 ) -> Result<Value, String> {
-    require_main(&window)?;
-    let kind = vault_selection::kind(&kind)?;
     app.state::<Arc<VaultRuntime>>().store()?;
     let binding = vault_selection::owner_binding(&app, &graph_id)?;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -32,7 +74,13 @@ pub(crate) async fn select_vault_source(
         let picker = app.state::<Arc<crate::vault_ui::Runtime>>().picker.clone();
         let (_request_guard, permit) = picker.enter()?;
         let (send, receive) = tokio::sync::oneshot::channel();
+        use crate::vault_capture::SourceKind;
         let title = match kind {
+            SourceKind::Trello => "Choose one Trello board JSON to import as a new Mycl graph",
+            SourceKind::OneNoteFolder => {
+                "Choose a OneNote notebook folder to import as a new Mycl graph"
+            }
+            SourceKind::OneNoteSection => "Choose a OneNote section to import as a new Mycl graph",
             crate::vault_capture::SourceKind::Folder => {
                 "Choose a folder to import into Mycl as a new graph"
             }
@@ -65,7 +113,13 @@ pub(crate) async fn select_vault_source(
                     let _ = send.send(result);
                 };
                 match kind {
-                    crate::vault_capture::SourceKind::Folder => dialog.pick_folder(chosen),
+                    SourceKind::Folder | SourceKind::OneNoteFolder => dialog.pick_folder(chosen),
+                    SourceKind::Trello => dialog
+                        .add_filter("Trello board JSON", &["json"])
+                        .pick_file(chosen),
+                    SourceKind::OneNoteSection => dialog
+                        .add_filter("OneNote section", &["one"])
+                        .pick_file(chosen),
                     crate::vault_capture::SourceKind::Zip => {
                         dialog.add_filter("Vault ZIP", &["zip"]).pick_file(chosen)
                     }

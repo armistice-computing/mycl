@@ -105,6 +105,11 @@ pub(crate) struct Plan {
     pub links: Vec<Link>,
     pub issues: Vec<Issue>,
     pub export_wires: Vec<export::ExportWire>,
+    /// The place of a folder or a document among its siblings in the
+    /// sidebar, by its id, when the source said one (`order` in a Mycl
+    /// Markdown folder's graph.json). A row not named here is written with
+    /// no order, as before. See `vault_plan_export::order`.
+    pub order: BTreeMap<String, u64>,
     pub tags: tags::TagPlan,
 }
 
@@ -460,6 +465,7 @@ pub(crate) fn build(
         links: vec![],
         issues: vec![],
         export_wires: vec![],
+        order: BTreeMap::new(),
         tags: tags::TagPlan::default(),
     };
     let mut admission = Admission::new(Limits::default());

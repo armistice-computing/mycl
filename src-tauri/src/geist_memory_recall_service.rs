@@ -291,7 +291,7 @@ mod tests {
     }
 
     fn memory(number: u64, content: &str, time: &str) -> LocalMemoryRecord {
-        LocalMemoryRecord {
+        LocalMemoryRecord { edited_at: None, edited_by: None,
             anchors: Vec::new(),
             number,
             block_id: format!("source-{number}"),

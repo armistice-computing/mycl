@@ -20,6 +20,28 @@ fn with_capture_sources(
     files: &[(&str, &[u8])],
     test: impl FnOnce(AppHandle, PathBuf, Binding, String),
 ) {
+    with_capture_source(
+        |_| {
+            let mut source = tempfile::tempfile().unwrap();
+            {
+                let mut zip = zip::ZipWriter::new(&mut source);
+                for &(name, bytes) in files {
+                    zip.start_file(name, zip::write::SimpleFileOptions::default())
+                        .unwrap();
+                    zip.write_all(bytes).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            (source, crate::vault_capture::SourceKind::Zip)
+        },
+        test,
+    );
+}
+
+fn with_capture_source(
+    source: impl FnOnce(&Path) -> (std::fs::File, crate::vault_capture::SourceKind),
+    test: impl FnOnce(AppHandle, PathBuf, Binding, String),
+) {
     let _serial = crate::tauri_runtime::profile_env_serial()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -41,16 +63,7 @@ fn with_capture_sources(
         crate::app_runtime::async_runtime::block_on(crate::vault_runtime::initialize(&app))
             .unwrap();
         let binding = crate::vault_selection::owner_binding(&app, "source").unwrap();
-        let mut source = tempfile::tempfile().unwrap();
-        {
-            let mut zip = zip::ZipWriter::new(&mut source);
-            for &(name, bytes) in files {
-                zip.start_file(name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                zip.write_all(bytes).unwrap();
-            }
-            zip.finish().unwrap();
-        }
+        let (source, kind) = source(root.path());
         let capture = app
             .state::<Arc<crate::vault_runtime::VaultRuntime>>()
             .store()
@@ -58,12 +71,7 @@ fn with_capture_sources(
         let grant = capture
             .lock()
             .unwrap()
-            .grant_selected(
-                binding.clone(),
-                source,
-                crate::vault_capture::SourceKind::Zip,
-                600000,
-            )
+            .grant_selected(binding.clone(), source, kind, 600000)
             .unwrap();
         let mut ticket = capture.lock().unwrap().begin(&grant, &binding).unwrap();
         let snapshot = ticket.capture();
@@ -570,4 +578,252 @@ fn plain_text_stays_an_attachment_without_markdown_interpretation() {
             assert_eq!(bytes, TEXT);
         });
     });
+}
+
+/// Local acceptance probe, not a bundled board. The caller supplies a fresh
+/// converter output and the original export; private note text stays out of logs.
+#[test]
+#[ignore = "requires MYCL_TRELLO_VAULT and MYCL_TRELLO_JSON"]
+fn converted_trello_board_survives_folder_import() {
+    use serde_json::Value;
+    use yrs::{updates::decoder::Decode, Transact};
+    let vault = PathBuf::from(std::env::var_os("MYCL_TRELLO_VAULT").unwrap());
+    let raw = std::fs::read(std::env::var_os("MYCL_TRELLO_JSON").unwrap()).unwrap();
+    let board: Value = serde_json::from_slice(&raw).unwrap();
+    let array = |k: &str| board[k].as_array().unwrap();
+    with_capture_source(
+        |profile| {
+            let kind = crate::vault_capture::SourceKind::Folder;
+            (
+                crate::vault_selection::open_selected_source(&vault, profile, kind).unwrap(),
+                kind,
+            )
+        },
+        |app, profile, _, scan| {
+            let (review, record) = crate::app_runtime::async_runtime::block_on(async {
+                let r = review(app.clone(), "source".into(), scan, "Acceptance".into())
+                    .await
+                    .unwrap();
+                let job = commit(
+                    app.clone(),
+                    r.clone(),
+                    r.digest().into(),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .unwrap();
+                (r, job)
+            });
+            assert_eq!(record.state, State::Published);
+            let graph = &record.identity.destination_graph;
+            let target = profile.join("graphs").join(graph);
+            let snap = crate::workspace_record_store::read_workspace_record(&target, graph)
+                .unwrap()
+                .snapshot
+                .unwrap();
+            let docs = snap["documents"].as_array().unwrap();
+            let folders = snap["folders"].as_array().unwrap();
+            assert_eq!(
+                docs.len(),
+                array("cards").len() + 1,
+                "one document per source card plus import report"
+            );
+            let mut task_count = 0;
+            let mut comment_count = 0;
+            let mut attachment_count = 0;
+            let report: Value =
+                serde_json::from_slice(&std::fs::read(vault.join("report.json")).unwrap()).unwrap();
+            let board_dir = report["board_directory"].as_str().unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut by_source = std::collections::BTreeMap::new();
+            for card in array("cards") {
+                let list = report["lists"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|l| l["id"] == card["idList"])
+                    .unwrap();
+                let file = list["notes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|n| n["card_id"] == card["id"])
+                    .unwrap();
+                let path = format!(
+                    "{}/{}/{}",
+                    board_dir,
+                    list["directory"].as_str().unwrap(),
+                    file["file"].as_str().unwrap()
+                );
+                let planned = review
+                    .plan
+                    .documents
+                    .iter()
+                    .find(|d| d.path == path)
+                    .expect("source card path");
+                let row = docs
+                    .iter()
+                    .find(|r| r["id"] == planned.id)
+                    .expect("missing card");
+                assert!(seen.insert(&planned.id), "duplicate imported identity");
+                by_source.insert(card["id"].as_str().unwrap(), planned.id.as_str());
+                let original_title = card["name"].as_str().unwrap();
+                let shortened = original_title.chars().count() > 512;
+                let expected_title = if shortened {
+                    original_title.chars().take(511).chain(['…']).collect()
+                } else if original_title.trim().is_empty() {
+                    "Untitled card".to_owned()
+                } else { original_title.to_owned() };
+                assert!(row["title"] == expected_title, "wrong card title");
+                let parent = folders.iter().find(|f| f["id"] == row["parentId"]).unwrap();
+                assert!(parent["name"] == list["directory"], "wrong folder");
+                let doc_id = row["id"].as_str().unwrap();
+                let bytes =
+                    std::fs::read(crate::paths::document_ydoc_state_path(&target, doc_id)).unwrap();
+                let doc = yrs::Doc::new();
+                doc.transact_mut()
+                    .apply_update(yrs::Update::decode_v1(&bytes).unwrap())
+                    .unwrap();
+                let rendered = crate::crdt_engine::projection::materialize_ydoc(&doc, doc_id);
+                if shortened {
+                    let normalized = original_title.replace("\r\n", "\n").replace('\r', "\n");
+                    let code_holds_title = rendered.tiptap_json["content"].as_array().unwrap().iter()
+                        .filter(|node| node["type"] == "codeBlock")
+                        .any(|node| node["content"].as_array().into_iter().flatten()
+                            .filter_map(|child| child["text"].as_str()).collect::<String>()
+                            .trim_end_matches('\n') == normalized.trim_end_matches('\n'));
+                    assert!(code_holds_title, "full title did not survive as literal code");
+                }
+                let nodes = rendered.tiptap_json["content"].as_array().unwrap();
+                let tasks: Vec<_> = nodes
+                    .iter()
+                    .filter(|n| n["attrs"]["listType"] == "task")
+                    .collect();
+                let items: Vec<_> = array("checklists")
+                    .iter()
+                    .filter(|c| c["idCard"] == card["id"])
+                    .flat_map(|c| c["checkItems"].as_array().unwrap())
+                    .collect();
+                assert_eq!(tasks.len(), items.len(), "checklist cardinality");
+                for item in items {
+                    assert!(
+                        tasks
+                            .iter()
+                            .any(|n| n["attrs"]["checked"] == (item["state"] == "complete")
+                                && n.to_string()
+                                    .contains(&serde_json::to_string(&item["name"]).unwrap())),
+                        "missing checkbox text/state"
+                    );
+                    task_count += 1;
+                }
+                for att in card["attachments"].as_array().unwrap() {
+                    assert!(
+                        rendered
+                            .tiptap_json
+                            .to_string()
+                            .contains(att["url"].as_str().unwrap()),
+                        "lost attachment reference"
+                    );
+                    attachment_count += 1;
+                }
+                for action in array("actions")
+                    .iter()
+                    .filter(|a| a["type"] == "commentCard" && a["data"]["card"]["id"] == card["id"])
+                {
+                    assert!(
+                        rendered
+                            .body
+                            .contains(action["data"]["text"].as_str().unwrap()),
+                        "lost comment"
+                    );
+                    assert!(
+                        rendered.body.contains(action["date"].as_str().unwrap()),
+                        "lost comment date"
+                    );
+                    let author = &action["memberCreator"];
+                    assert!(
+                        ["fullName", "username"]
+                            .iter()
+                            .filter_map(|k| author[*k].as_str())
+                            .any(|v| rendered.body.contains(v)),
+                        "lost comment attribution"
+                    );
+                    comment_count += 1;
+                }
+            }
+            for list in report["lists"].as_array().unwrap() {
+                assert!(
+                    folders.iter().any(|f| f["name"] == list["directory"]),
+                    "missing list folder"
+                );
+            }
+            if let Ok(n) = std::env::var("MYCL_TRELLO_EXPECT_WIRES") {
+                assert_eq!(
+                    snap["wires"].as_array().unwrap().len(),
+                    n.parse::<usize>().unwrap()
+                );
+            }
+            if let Ok(edge) = std::env::var("MYCL_TRELLO_EXPECT_EDGE") {
+                let (from, to) = edge.split_once(':').unwrap();
+                assert!(
+                    snap["wires"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|w| w["sourceDocumentId"] == by_source[from]
+                            && w["targetDocumentId"] == by_source[to]
+                            && w["predicate"] == "relatedTo"),
+                    "missing expected directed card wire"
+                );
+            }
+            let preserved = snap["artifacts"].as_array().unwrap().iter().any(|a| {
+                let id = a["id"].as_str().unwrap();
+                crate::original_file_service::read_artifact_original_file(&app, graph, id)
+                    .is_ok_and(|(_, b)| b == raw)
+            });
+            assert!(preserved, "original JSON did not survive byte-for-byte");
+            eprintln!("published: {} cards, {} list folders, {} task items, {} comments, {} attachment references; {} planned notes, {} wires",array("cards").len(),array("lists").len(),task_count,comment_count,attachment_count,review.notes.len(),snap["wires"].as_array().unwrap().len());
+        },
+    );
+}
+
+#[test]
+fn published_folder_labels_use_workspace_names() {
+    with_capture_sources(
+        &[("Folder With Spaces/note.md", b"body")],
+        |app, profile, _, scan| {
+            let record = crate::app_runtime::async_runtime::block_on(async {
+                let r = review(app.clone(), "source".into(), scan, "Imported".into())
+                    .await
+                    .unwrap();
+                commit(
+                    app,
+                    r.clone(),
+                    r.digest().into(),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .unwrap()
+            });
+            let id = record.identity.destination_graph;
+            let snapshot = crate::workspace_record_store::read_workspace_record(
+                &profile.join("graphs").join(&id),
+                &id,
+            )
+            .unwrap()
+            .snapshot
+            .unwrap();
+            let folders = snapshot["folders"].as_array().unwrap();
+            let root = folders
+                .iter()
+                .find(|f| f["name"] == "Imported")
+                .expect("named root");
+            let list = folders
+                .iter()
+                .find(|f| f["name"] == "Folder With Spaces")
+                .expect("named list");
+            assert_eq!(list["parentId"], root["id"]);
+            assert_eq!(snapshot["documents"][0]["parentId"], list["id"]);
+        },
+    );
 }

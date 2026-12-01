@@ -1824,6 +1824,22 @@
       ]
     },
     {
+      "name": "find_replace",
+      "status": "implemented-crdt-queued",
+      "scopes": [
+        "documents.write.crdt",
+        "workspace.write.crdt",
+        "wires.write"
+      ]
+    },
+    {
+      "name": "refresh_wires",
+      "status": "implemented-crdt-queued",
+      "scopes": [
+        "wires.write"
+      ]
+    },
+    {
       "name": "edit_comment",
       "status": "implemented-crdt-queued",
       "scopes": [

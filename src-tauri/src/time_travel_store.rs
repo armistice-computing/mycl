@@ -1,7 +1,7 @@
 use crate::{
     app_error::{AppError, AppResult},
     storage::{read_json, write_json},
-    storage_file_ops::{read_bytes, remove_dir_all, write_bytes},
+    storage_file_ops::{read_bytes, remove_dir_all},
     time_travel_paths::{
         restore_point_dir, restore_point_index_path, restore_point_manifest_path,
         restore_point_workspace_bytes_path, restore_point_workspace_snapshot_path,
@@ -72,6 +72,7 @@ pub(crate) fn read_manifest(
     Ok(manifest)
 }
 
+#[cfg(test)]
 pub(crate) fn write_document_bytes(
     graph_dir: &Path,
     restore_point_id: &str,
@@ -107,6 +108,7 @@ pub(crate) fn write_manifest(graph_dir: &Path, manifest: &RestorePointManifest) 
     write_json(&path, manifest).map_err(AppError::storage)
 }
 
+#[cfg(test)]
 pub(crate) fn write_workspace_bundle(
     graph_dir: &Path,
     restore_point_id: &str,
@@ -114,7 +116,7 @@ pub(crate) fn write_workspace_bundle(
     snapshot: &serde_json::Value,
 ) -> AppResult<()> {
     let bytes_path = restore_point_workspace_bytes_path(graph_dir, restore_point_id);
-    write_bytes(&bytes_path, ydoc_bytes).map_err(AppError::storage)?;
+    crate::storage_file_ops::write_bytes(&bytes_path, ydoc_bytes).map_err(AppError::storage)?;
     let snapshot_path = restore_point_workspace_snapshot_path(graph_dir, restore_point_id);
     write_json(&snapshot_path, snapshot).map_err(AppError::storage)
 }
@@ -295,6 +297,7 @@ mod tests {
             document_count: 1,
             folder_count: 0,
             artifact_count: 0,
+            archive: false,
         }
     }
 
