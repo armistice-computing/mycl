@@ -28,6 +28,7 @@ impl ResponseView {
             Self::Machine => value,
             Self::AgentV1 => {
                 let mut result = compact_result(name, &value);
+                crate::mcp_agent_fields::tidy(name, &mut result);
                 crate::mcp_agent_timestamps::format_timestamps(name, &mut result);
                 result
             }

@@ -39,6 +39,8 @@ mod tests {
             token_hash: hash_loopback_token("sophia-lb-secret"),
             grant_profile_id: Some("read-only".to_string()),
             scopes: vec!["graphs.read".to_string()],
+            graph_ids: Vec::new(),
+            graph_incarnations: Vec::new(),
             home_graph_id: None,
             home_graph_set_at: None,
             created_at: "1000".to_string(),

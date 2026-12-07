@@ -1595,6 +1595,13 @@
       ]
     },
     {
+      "name": "search",
+      "status": "implemented-lexical-semantic-if-indexed",
+      "scopes": [
+        "search.lexical.read"
+      ]
+    },
+    {
       "name": "create_document",
       "status": "implemented-crdt-queued",
       "scopes": [

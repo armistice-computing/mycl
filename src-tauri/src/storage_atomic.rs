@@ -64,11 +64,35 @@ pub(crate) fn write_bytes_atomic(
 }
 
 pub(crate) fn sync_parent_dir(parent: &Path) -> Result<(), String> {
-    fs::OpenOptions::new()
-        .read(true)
-        .open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("sync parent {}: {error}", display_path(parent)))
+    #[cfg(unix)]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync parent {}: {error}", display_path(parent)))
+    }
+    // Windows will not open a directory as a file ("Access is denied", os
+    // error 5); Mycl's first Windows launch died here (2026-12-06). So the
+    // rename is not flushed. The file itself was synced first, so after a
+    // power loss there is the old file or the whole new one, never a torn
+    // one; but the newest rename itself may be undone. Unix guarantees more
+    // here. A best-effort flush (a directory handle opened with
+    // FILE_FLAG_BACKUP_SEMANTICS, then FlushFileBuffers) is a follow-up.
+    // The directory must still exist, as on Unix.
+    #[cfg(not(unix))]
+    {
+        fs::metadata(parent)
+            .map_err(|error| error.to_string())
+            .and_then(|metadata| {
+                if metadata.is_dir() {
+                    Ok(())
+                } else {
+                    Err("not a directory".to_string())
+                }
+            })
+            .map_err(|error| format!("sync parent {}: {error}", display_path(parent)))
+    }
 }
 
 pub(crate) fn atomic_temp_path(path: &Path) -> PathBuf {

@@ -255,6 +255,8 @@ mod tests {
                 grant_profile_id: None,
                 scopes: Some(vec!["rdf.query".to_string()]),
                 expires_in_days: None,
+                graph_ids: None,
+                kit_access: None,
             },
         )
         .expect("create scoped client token")

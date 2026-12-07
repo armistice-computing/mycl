@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 
 pub(crate) const ATTUNE_MAX_CHARS: usize = 40_000;
 const ATTUNE_MIN_CHARS: usize = 4_000;
-const DEFAULT_RECALL_LIMIT: u64 = 2;
+/// As many notes as recall shows when not told.
+const DEFAULT_RECALL_LIMIT: u64 = crate::geist_memory_recall_service::DEFAULT_RECALL_MEMORIES as u64;
 const DEFAULT_IMPORTANT_LIMIT: u64 = 5;
 /// Room kept for the truncation note itself.
 const NOTE_RESERVE: usize = 600;

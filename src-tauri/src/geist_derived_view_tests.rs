@@ -58,8 +58,8 @@ fn derived_access_metadata_reaches_workspace_and_all_document_read_formats() {
             let hosted = crate::document_hosted_projection::hosted_document_response(app, GRAPH, id).unwrap();
             assert_access(&serde_json::to_value(hosted).unwrap(), derived);
             let digest = block_on(crate::document_digest_service::mcp_local_document_digest(app.clone(),
-                &json!({"graphId":GRAPH,"documentId":id}))).unwrap();
-            assert_access(&digest["metadata"], derived);
+                &json!({"graphId":GRAPH,"documentId":id}), false)).unwrap();
+            assert_access(&digest, derived);
         }
         let records = crate::document_service::read_graph_documents_cold(graph_dir).unwrap();
         let mut forged = vec![json!({"id":"imported","readOnly":false,"derived":true,"readOnlyOwner":"geist"}),
@@ -138,6 +138,7 @@ fn geist_derived_publishers_work_through_async_mcp_dispatch() {
             jobs: &jobs,
             credential_actor: None,
             token_id: None,
+            developer: false,
         };
         block_on(async {
             let song = (crate::mcp_dispatch_registry::lookup("sing")

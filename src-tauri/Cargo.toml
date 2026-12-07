@@ -1,6 +1,6 @@
 [package]
 name = "garden"
-version = "0.2.0"
+version = "0.3.0"
 description = "Mycl: a local knowledge graph that people and agents write in together"
 authors = ["Veronica Chambers"]
 repository = "https://github.com/armistice-computing/mycl"

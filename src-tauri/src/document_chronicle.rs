@@ -509,7 +509,7 @@ pub(crate) fn revision_guard(expected: Option<u64>, current: u64, force: bool) -
         return Ok(());
     }
     Err(format!(
-        "revision conflict: expected {expected}, actual {current}; the document changed since your read — re-read it, or pass force=true to override (the override is recorded)"
+        "revision conflict: expected {expected}, actual {current}; the document changed since your read: re-read it and send its revision, or leave expectedRevision out to write over what is there"
     ))
 }
 
@@ -662,7 +662,7 @@ mod tests {
         assert!(revision_guard(Some(6), 7, false).is_ok(), "replay tolerance");
         let conflict = revision_guard(Some(3), 7, false).unwrap_err();
         assert!(conflict.starts_with("revision conflict: expected 3, actual 7"));
-        assert!(conflict.contains("force=true"));
+        assert!(conflict.contains("leave expectedRevision out") && !conflict.contains("force"), "{conflict}");
         assert!(revision_guard(Some(3), 7, true).is_ok(), "force bypasses");
     }
 

@@ -11,7 +11,7 @@ const MAX_LIST_LIMIT: usize = 500;
 const DEFAULT_LIST_BYTES: usize = 64 * 1024;
 const MIN_LIST_BYTES: usize = 8 * 1024;
 const MAX_LIST_BYTES: usize = 256 * 1024;
-const DEFAULT_READ_CHARS: usize = 64 * 1024;
+pub(crate) const DEFAULT_READ_CHARS: usize = 64 * 1024;
 const MAX_READ_CHARS: usize = 256 * 1024;
 
 pub(super) fn mcp_local_list_documents(

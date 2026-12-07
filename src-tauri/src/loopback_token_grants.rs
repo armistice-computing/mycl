@@ -44,6 +44,7 @@ pub(crate) const GARDEN_MCP_TOOLS: &[&str] = &[
     "get_block",
     "query_blocks",
     "search_documents",
+    "search",
     "search_blocks",
     "document_digest",
     "write_document",
@@ -59,15 +60,17 @@ pub(crate) const GARDEN_MCP_TOOLS: &[&str] = &[
     "create_wires",
     "get_wires",
     "traverse_wires",
-    "list_wire_predicates",
     "remember",
     "recall",
-    "archive_memories",
     "music",
     "sing",
     "diary",
     "read_diary",
     "value",
+    // Reads the graph's scoring with no changes, saves changes (Eschaton,
+    // 2026-12-05: one tool, here and in hivemind; the description asks the
+    // agent to ask the person before changing it).
+    "revaluate",
     "get_block_values",
     "get_important_blocks",
     "sparql_query",
@@ -79,6 +82,148 @@ pub(crate) const GARDEN_MCP_TOOLS: &[&str] = &[
     "ingest_artifact",
     "list_artifact_kinds",
 ];
+
+/// The two kits for small models (Eschaton, 2026-12-02; module `mcp_kits`).
+/// A key with one of these profiles is shown the kit's own short tool list,
+/// not the catalog: flat parameters, plain-text results. Each kit tool is an
+/// adapter onto the full tools named here, and these lists are the grant: an
+/// adapter's call is checked like any other call, so a kit can do exactly
+/// what these tools can do and nothing else. The kit's own names (doc_read,
+/// wire_link, sing...) are in `mcp_kits`.
+pub(crate) const MINIMAL_PROFILE_ID: &str = "minimal";
+pub(crate) const COMPACT_PROFILE_ID: &str = "compact";
+
+pub(crate) const MINIMAL_KIT_TOOLS: &[&str] = &[
+    "music",
+    "sing",
+    "remember",
+    "recall",
+    "get_workspace",
+    "search_documents",
+    "search",
+    "search_blocks",
+    "read_document",
+    "read_blocks",
+    "write_document",
+    "insert_blocks",
+    "create_wires",
+    "list_graphs",
+    "set_home_graph",
+];
+
+pub(crate) const COMPACT_KIT_TOOLS: &[&str] = &[
+    "music",
+    "sing",
+    "remember",
+    "recall",
+    "get_workspace",
+    "search_documents",
+    "search",
+    "search_blocks",
+    "read_document",
+    "read_blocks",
+    "write_document",
+    "insert_blocks",
+    "create_wires",
+    "list_graphs",
+    "set_home_graph",
+    "diary",
+    "value",
+    "get_important_blocks",
+    "document_digest",
+    "edit_comment",
+    "find_replace",
+    "create_folder",
+    "move_documents",
+    "rename",
+    "delete",
+];
+
+/// What a kit key may do, as a person picks it when the key is made
+/// (Eschaton, 2026-12-04). The levels are presets: each is the scopes of a
+/// list of full tools, and a kit key's stored scopes decide which kit tools it
+/// is shown and may call. A key made with other scopes inside the kit's own
+/// is "custom".
+///
+/// Read only changes nothing in the graph, so it leaves out the agent's
+/// memory tools too (sing, remember, diary, value): such a key keeps nothing
+/// between sessions.
+pub(crate) const KIT_ACCESS_LEVELS: &[&str] = &["read", "write", "delete"];
+
+const KIT_READ_TOOLS: &[&str] = &[
+    "music", "recall", "get_workspace", "search", "search_documents", "search_blocks", "read_document",
+    "read_blocks", "get_important_blocks", "document_digest", "list_graphs", "set_home_graph",
+];
+const KIT_WRITE_TOOLS: &[&str] = &[
+    "sing", "remember", "diary", "value", "write_document", "insert_blocks", "create_wires",
+    "edit_comment", "find_replace", "create_folder", "move_documents", "rename",
+];
+
+/// The full tools a kit key of this level may reach: the level's own, cut to
+/// the kit's. None for a profile that is not a kit, or a level the kit does
+/// not have (minimal has no delete).
+fn kit_level_tools(profile_id: &str, access: &str) -> Option<Vec<&'static str>> {
+    let kit: &[&str] = match profile_id {
+        MINIMAL_PROFILE_ID => MINIMAL_KIT_TOOLS,
+        COMPACT_PROFILE_ID => COMPACT_KIT_TOOLS,
+        _ => return None,
+    };
+    let level: Vec<&str> = match access {
+        "read" => KIT_READ_TOOLS.to_vec(),
+        "write" => [KIT_READ_TOOLS, KIT_WRITE_TOOLS].concat(),
+        "delete" if kit.contains(&"delete") => return Some(kit.to_vec()),
+        _ => return None,
+    };
+    Some(kit.iter().copied().filter(|tool| level.contains(tool)).collect())
+}
+
+/// The scopes a kit needs for a list of full tools. Two tools are narrower
+/// in a kit than in the full list: a kit moves a page inside one graph (the
+/// full move tool also lists what a move ACROSS graphs needs, deleting
+/// among it), and a kit deletes pages only (the full delete tool also
+/// deletes wires and graphs). So a kit key never holds graphs.delete, and a
+/// key that may write but not delete holds no deleting scope at all.
+fn kit_tool_scopes(all_scopes: &[&'static str], tools: &[&'static str]) -> Vec<&'static str> {
+    let mut wanted = BTreeSet::from(["mcp.tools.read", "mcp.tools.call"]);
+    for tool in tools {
+        match *tool {
+            "move_documents" => {
+                wanted.insert("workspace.write.crdt");
+            }
+            "delete" => wanted.extend(crate::loopback_scopes::delete_scopes("documents").unwrap_or_default()),
+            other => wanted.extend(crate::loopback_scopes::mcp_tool_scopes(other)),
+        }
+    }
+    all_scopes.iter().copied().filter(|scope| wanted.contains(scope)).collect()
+}
+
+/// The scopes of a kit access level.
+pub(crate) fn kit_access_scopes(profile_id: &str, access: &str) -> Option<Vec<String>> {
+    let tools = kit_level_tools(profile_id, access)?;
+    let all = loopback_scope_keys();
+    Some(kit_tool_scopes(&all, &tools).into_iter().map(str::to_string).collect())
+}
+
+/// The level a kit key's scopes amount to: one of the presets by name, or
+/// "custom". None for a key that is not a kit key.
+pub(crate) fn kit_access_of(profile_id: Option<&str>, scopes: &[String]) -> Option<&'static str> {
+    let profile_id = profile_id?;
+    let held: BTreeSet<&str> = scopes.iter().map(String::as_str).collect();
+    // The fullest first: a kit whose write and delete levels hold the same
+    // scopes is named by its fullest.
+    for access in ["delete", "write", "read"] {
+        if let Some(level) = kit_access_scopes(profile_id, access) {
+            if level.iter().map(String::as_str).collect::<BTreeSet<_>>() == held {
+                return Some(match access {
+                    "delete" => "delete",
+                    "write" => "write",
+                    _ => "read",
+                });
+            }
+        }
+    }
+    matches!(profile_id, MINIMAL_PROFILE_ID | COMPACT_PROFILE_ID).then_some("custom")
+}
 
 /// The developer profile carries every connector-issuable scope and no tool
 /// allowlist, so a token minted with it sees the whole registered catalog,
@@ -100,6 +245,7 @@ pub(crate) const LITE_MCP_TOOLS: &[&str] = &[
     "read_document",
     "read_document_at_snapshot",
     "recall",
+    "search",
     "search_blocks",
     "search_documents",
     "traverse_wires",
@@ -117,13 +263,13 @@ pub(crate) const ANGEL_MCP_TOOLS: &[&str] = &[
     "get_wires",
     "get_workspace",
     "insert_blocks",
-    "list_wire_predicates",
     "music",
     "query_blocks",
     "read_blocks",
     "read_document",
     "read_document_at_snapshot",
     "recall",
+    "search",
     "search_blocks",
     "search_documents",
     "traverse_wires",
@@ -154,7 +300,6 @@ pub(crate) const MU_MCP_TOOLS: &[&str] = &[
     "get_wires",
     "get_workspace",
     "list_graphs",
-    "list_wire_predicates",
     "music",
     "query_blocks",
     "read_blocks",
@@ -162,6 +307,7 @@ pub(crate) const MU_MCP_TOOLS: &[&str] = &[
     "read_document",
     "read_document_at_snapshot",
     "recall",
+    "search",
     "search_blocks",
     "search_documents",
     "sparql_query",
@@ -207,6 +353,7 @@ pub(crate) const HIVEMIND_MCP_TOOLS: &[&str] = &[
     "refresh_wires",
     "remember",
     "rename",
+    "search",
     "search_blocks",
     "search_documents",
     "set_home_graph",
@@ -216,6 +363,7 @@ pub(crate) const HIVEMIND_MCP_TOOLS: &[&str] = &[
     "traverse_wires",
     "update_blocks",
     "value",
+    "revaluate",
     "write_document",
 ];
 
@@ -234,6 +382,8 @@ pub(crate) fn mcp_tool_names_for_grant_profile(
         Some("hivemind") => Some(HIVEMIND_MCP_TOOLS),
         Some(MU_PROFILE_ID) => Some(MU_MCP_TOOLS),
         Some(GARDEN_PROFILE_ID) => Some(GARDEN_MCP_TOOLS),
+        Some(MINIMAL_PROFILE_ID) => Some(MINIMAL_KIT_TOOLS),
+        Some(COMPACT_PROFILE_ID) => Some(COMPACT_KIT_TOOLS),
         _ => None,
     }
 }
@@ -328,6 +478,24 @@ fn loopback_grant_profiles(all_scopes: &[&'static str]) -> Vec<LoopbackGrantProf
         .filter(|scope| !scope.starts_with("loopback."))
         .collect::<Vec<_>>();
     vec![
+        LoopbackGrantProfile {
+            id: COMPACT_PROFILE_ID,
+            label: "Compact (small local models)",
+            description: "About twenty simple tools with plain-text answers, for a small model running on your own computer: read, write, search and wire documents, comment and value passages, keep notes, a Song and a Diary.",
+            scopes: kit_tool_scopes(all_scopes, COMPACT_KIT_TOOLS),
+            default_grant: false,
+            mutating: true,
+            client_issuable: true,
+        },
+        LoopbackGrantProfile {
+            id: MINIMAL_PROFILE_ID,
+            label: "Minimal (very small models)",
+            description: "Ten simple tools with plain-text answers, for the smallest models: read, write, search and wire documents, keep notes and a Song.",
+            scopes: kit_tool_scopes(all_scopes, MINIMAL_KIT_TOOLS),
+            default_grant: false,
+            mutating: true,
+            client_issuable: true,
+        },
         LoopbackGrantProfile {
             id: GARDEN_PROFILE_ID,
             label: "Mycl agent",
@@ -442,8 +610,9 @@ pub(crate) fn garden_profile_scopes() -> &'static [&'static str] {
 /// garden profile's set is a garden key in everything but name: it gets
 /// garden's ceiling (tools = GARDEN_MCP_TOOLS ∩ scope-allowed, REST writes
 /// refused). Without this a "read and write" scope key reached
-/// crdt_operation, flush_crdt, remember_batch and revaluate through coarse
-/// scopes, and wrote over REST, which no garden-profile key may (Delta,
+/// crdt_operation, flush_crdt and remember_batch through coarse scopes
+/// (revaluate too, before it became a garden tool on 2026-12-05), and wrote
+/// over REST, which no garden-profile key may (Delta,
 /// 2026-10-30, on a real cell). A key asking for any scope outside garden's
 /// set (developer-grade) keeps its own shape; so does any profiled key.
 pub(crate) fn effective_grant_profile_id(
@@ -465,9 +634,17 @@ pub(crate) fn effective_grant_profile_id(
 }
 
 pub(crate) fn garden_scopes(all_scopes: &[&'static str]) -> Vec<&'static str> {
+    tool_list_scopes(all_scopes, GARDEN_MCP_TOOLS)
+}
+
+/// The scopes a tool list needs and no others, with the two MCP entry scopes.
+pub(crate) fn tool_list_scopes(
+    all_scopes: &[&'static str],
+    tools: &[&'static str],
+) -> Vec<&'static str> {
     let available = all_scopes.iter().copied().collect::<BTreeSet<_>>();
     let mut wanted = BTreeSet::from(["mcp.tools.read", "mcp.tools.call"]);
-    for tool in GARDEN_MCP_TOOLS {
+    for tool in tools {
         wanted.extend(crate::loopback_scopes::mcp_tool_scopes(tool));
     }
     all_scopes
@@ -602,7 +779,7 @@ mod tests {
         }
         // Every Mu tool is one the hivemind (L1) surface also has.
         for tool in tools {
-            assert!(HIVEMIND_MCP_TOOLS.contains(tool) || *tool == "list_wire_predicates", "{tool}");
+            assert!(HIVEMIND_MCP_TOOLS.contains(tool), "{tool}");
         }
     }
 
@@ -676,7 +853,7 @@ mod tests {
             "rdf_load", "rdf_dump", "sparql_update", "sparql_query_named", "manage_graph",
             "source_pull", "source_push", "source_rebuild", "crdt_operation", "remember_batch",
             "emporium_read", "emporium_write", "emporium_retract", "restore_to_restore_point",
-            "get_values", "revaluate", "flush_crdt",
+            "get_values", "flush_crdt",
         ] {
             assert!(!GARDEN_MCP_TOOLS.contains(&transport), "{transport} must not reach a garden agent");
         }
@@ -686,7 +863,14 @@ mod tests {
         ] {
             assert!(!GARDEN_MCP_TOOLS.contains(&redundant), "{redundant} was left out of the garden profile");
         }
-        assert_eq!(GARDEN_MCP_TOOLS.len(), 52);
+        // Moved to the developer profile, 2026-12-04: the wire kinds are in the
+        // wire tool's own description and in its refusal, and memories are no
+        // longer one document that can bloat.
+        for moved in ["list_wire_predicates", "archive_memories"] {
+            assert!(!GARDEN_MCP_TOOLS.contains(&moved) && !HIVEMIND_MCP_TOOLS.contains(&moved) && !MU_MCP_TOOLS.contains(&moved), "{moved}");
+        }
+        assert_eq!(GARDEN_MCP_TOOLS.len(), 52, "search joined 2026-12-04, revaluate 2026-12-05");
+        assert!(GARDEN_MCP_TOOLS.contains(&"revaluate") && HIVEMIND_MCP_TOOLS.contains(&"revaluate"));
         let unique = GARDEN_MCP_TOOLS.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(unique.len(), GARDEN_MCP_TOOLS.len());
         assert!(mcp_tool_names_for_grant_profile(Some(DEVELOPER_PROFILE_ID)).is_none());
@@ -715,7 +899,7 @@ mod tests {
         assert_eq!(effective_grant_profile_id(None, &[]), None);
         // The ceiling hides the transport tools a coarse scope would reach.
         let tools = mcp_tool_names_for_grant_profile(Some(GARDEN_PROFILE_ID)).expect("garden tools");
-        for hidden in ["crdt_operation", "flush_crdt", "remember_batch", "revaluate", "emporium_read", "get_values", "sparql_query_named"] {
+        for hidden in ["crdt_operation", "flush_crdt", "remember_batch", "emporium_read", "get_values", "sparql_query_named"] {
             assert!(!tools.contains(&hidden), "{hidden} must be hidden under the garden ceiling");
         }
     }

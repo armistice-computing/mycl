@@ -65,6 +65,8 @@ mod tests {
             token_hash: "hash".into(),
             grant_profile_id: None,
             scopes: vec!["documents.read".into()],
+            graph_ids: Vec::new(),
+            graph_incarnations: Vec::new(),
             home_graph_id: None,
             home_graph_set_at: None,
             created_at: "0".into(),

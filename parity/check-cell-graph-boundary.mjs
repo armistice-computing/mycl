@@ -455,15 +455,31 @@ if (
 ) {
   fail('the complete recovered prefix must be owner-validated before enqueue')
 }
+// Since 243cbc0 (2026-11-13) the plain enqueue and the guarded admission
+// share admit_crdt_operation_inner, which authorizes before it takes a
+// graph lease (one lease per graph id, sorted, for cross-graph moves).
 const enqueueBody =
   rustFunction(queueSource, 'enqueue_crdt_operation_outcome_inner') ?? ''
-const enqueueGraphState = enqueueBody.indexOf(
-  'coordinator.acquire_hot_write(&input.graph_id)',
-)
+const admitBody = rustFunction(queueSource, 'admit_crdt_operation_inner') ?? ''
+const admitGraphState = admitBody.indexOf('coordinator.acquire_hot_write(')
+// The guarded entry (vault import) shares the same admission, and the
+// authorization must not depend on which entry came in (angel review,
+// 2026-12-04): no `guarded` in the statement that opens the guard.
+const guardedEntryBody = rustFunction(queueSource, 'admit_crdt_operation') ?? ''
+const authorizeAt = admitBody.indexOf('.authorize_crdt_operation(')
+const guardOpening = authorizeAt < 0 ? '' : admitBody.slice(admitBody.lastIndexOf('if ', authorizeAt), authorizeAt)
 if (
-  !enqueueBody.includes('.authorize_crdt_operation(') ||
-  enqueueGraphState < 0 ||
-  enqueueBody.indexOf('.authorize_crdt_operation(') > enqueueGraphState
+  !guardedEntryBody.includes('admit_crdt_operation_inner(') ||
+  guardOpening.includes('guarded')
+) {
+  fail('guarded CRDT admission must pass through the same unconditional guard')
+}
+if (
+  !enqueueBody.includes('admit_crdt_operation_inner(') ||
+  !admitBody.includes('.authorize_crdt_operation(') ||
+  admitGraphState < 0 ||
+  admitBody.indexOf('.authorize_crdt_operation(') > admitGraphState ||
+  queueSource.split('.acquire_hot_write(').length !== 2
 ) {
   fail('fresh internal CRDT work must be guarded before graph state')
 }

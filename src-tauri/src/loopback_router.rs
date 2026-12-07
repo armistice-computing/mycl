@@ -97,6 +97,16 @@ pub(super) fn loopback_router(state: Arc<LoopbackState>) -> Router {
         .merge(loopback_mcp_router())
         .layer(DefaultBodyLimit::max(LOCAL_UPLOAD_REQUEST_MAX_BYTES));
 
+    // A key limited to some graphs reaches them through its MCP tools only.
+    // This is the one place that says so for REST: in front of every route
+    // and every body extractor, so a route added later is closed to such a
+    // key without having to remember it. (`key_graph_limit`.)
+    let limited_key_state = state.clone();
+    let router = router.layer(middleware::from_fn_with_state(
+        limited_key_state,
+        limited_key_gate,
+    ));
+
     // Chronicle principal: innermost, so the task-local actor wraps exactly
     // the handler (and any CRDT enqueue it performs) — see
     // `loopback_actor_middleware`.
@@ -134,6 +144,48 @@ pub(super) fn loopback_router(state: Arc<LoopbackState>) -> Router {
         ))
         .layer(cors)
         .with_state(state)
+}
+
+/// Where a key limited to some graphs may go over HTTP: its MCP entry, and
+/// the health check. Exact paths, nothing by prefix.
+fn limited_key_may_reach(method: &axum::http::Method, path: &str) -> bool {
+    matches!(
+        (method.as_str(), path),
+        ("POST", "/mcp") | ("GET", "/mcp") | ("GET", "/health") | ("HEAD", "/health")
+    )
+}
+
+async fn limited_key_gate(
+    State(state): State<Arc<LoopbackState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    // The owner's token, a request with no key, and a key that is not a key
+    // are not this gate's: the routes answer those as they always have.
+    let presented = crate::loopback_http::bearer_token(request.headers()).filter(|token| *token != state.token);
+    let limited = match presented {
+        None => false,
+        Some(token) => match crate::loopback_client_token_service::resolve_loopback_client_token_authorization(&state.app, token) {
+            Ok(key) => key.is_some_and(|key| !key.graph_ids.is_empty()),
+            // The key store could not be read, so this gate cannot tell
+            // whether the key is limited. It must not wave the request on to
+            // the routes as if it were not (Epsilon's review, 2026-12-02).
+            Err(error) => {
+                log::warn!(target: "key_graph_limit", "key store unreadable at the gate: {error}");
+                return crate::loopback_http::loopback_error(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "the key store could not be read; try again",
+                );
+            }
+        },
+    };
+    if limited && !limited_key_may_reach(request.method(), request.uri().path()) {
+        return crate::loopback_http::loopback_error(
+            axum::http::StatusCode::FORBIDDEN,
+            crate::key_graph_limit::REST_REFUSAL,
+        );
+    }
+    next.run(request).await
 }
 
 async fn cell_activity_middleware(

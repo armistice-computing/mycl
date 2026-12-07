@@ -27,7 +27,7 @@ pub(super) fn format_timestamps(tool: &str, value: &mut Value) {
     });
 }
 
-fn is_raw_result(tool: &str) -> bool {
+pub(super) fn is_raw_result(tool: &str) -> bool {
     matches!(
         tool,
         "sparql_query"
@@ -105,6 +105,9 @@ fn is_record_container(key: &str, tool: &str) -> bool {
     }
     if key == "target" || key == "baseline" {
         return tool == "diff_restore_points";
+    }
+    if key == "list" {
+        return tool == "document_digest";
     }
     matches!(
         key.replace('_', "").to_ascii_lowercase().as_str(),

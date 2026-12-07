@@ -1,6 +1,6 @@
 {
   "name": "garden",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Mycl — local-first native knowledge-graph desktop",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",

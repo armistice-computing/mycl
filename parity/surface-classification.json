@@ -600,6 +600,7 @@
     "emporium_vocab": "hosted-only"
   },
   "localMcpExtensions": {
+    "search": "implemented",
     "cancel_restore_operation": "implemented",
     "create_document": "implemented",
     "create_restore_point": "implemented",

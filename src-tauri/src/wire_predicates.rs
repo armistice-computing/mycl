@@ -67,6 +67,28 @@ pub(crate) fn wire_predicate_names() -> String {
     WIRE_PREDICATES.iter().map(|predicate| predicate.name).collect::<Vec<_>>().join(", ")
 }
 
+/// The fourteen as a tool description gives them: each group's question,
+/// then the kinds that answer it, in the groups' order. This is the one
+/// place that sentence is made; the tool list and the kits take it from
+/// here, so no tool can disagree with the check about what a wire may be.
+pub(crate) fn wire_kinds_by_question() -> String {
+    WIRE_PREDICATE_GROUPS
+        .iter()
+        .filter_map(|(group, question)| {
+            let kinds: Vec<&str> =
+                WIRE_PREDICATES.iter().filter(|predicate| predicate.category == *group).map(|predicate| predicate.name).collect();
+            (!kinds.is_empty()).then(|| {
+                if *group == "Generic" {
+                    format!("Only when no closer word fits: {}.", kinds.join(", "))
+                } else {
+                    format!("{question} {}.", kinds.join(", "))
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What a new wire stores for `raw`, or None when `raw` is not a predicate a
 /// new wire may take. A short name matches whatever its case and is stored in
 /// its one spelling ("Supports" is supports, never a second predicate). The

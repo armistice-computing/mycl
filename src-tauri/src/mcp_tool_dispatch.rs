@@ -19,6 +19,44 @@ pub(crate) fn tool_outside_profile_message(name: &str) -> String {
     }
 }
 
+/// Who is calling: what the presented key may do, and where.
+#[derive(Clone, Copy)]
+pub(crate) struct McpCaller<'a> {
+    pub(crate) token_scopes: &'a [String],
+    pub(crate) grant_profile_id: Option<&'a str>,
+    pub(crate) token_id: Option<&'a str>,
+    pub(crate) home_graph_id: Option<&'a str>,
+    pub(crate) key_graph_ids: &'a [String],
+    pub(crate) role: crate::cell_graph_boundary::CellRole,
+}
+
+/// A tool call that did not run or did not succeed, as the JSON-RPC error it
+/// becomes.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolRefusal {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+    pub(crate) data: Option<serde_json::Value>,
+}
+
+impl ToolRefusal {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self { code: -32602, message: message.into(), data: None }
+    }
+
+    fn into_response(self, id: Option<serde_json::Value>) -> McpRpcResponse {
+        mcp_error_with_data(id, self.code, self.message, self.data)
+    }
+}
+
+fn scope_refusal(token_scopes: &[String], required_scope: &str) -> Option<ToolRefusal> {
+    (!token_scopes.iter().any(|candidate| candidate == required_scope)).then(|| ToolRefusal {
+        code: -32003,
+        message: format!("loopback token missing required scope {required_scope}"),
+        data: None,
+    })
+}
+
 pub(crate) async fn handle_mcp_tool_call(
     state: &LoopbackState,
     id: Option<serde_json::Value>,
@@ -27,6 +65,7 @@ pub(crate) async fn handle_mcp_tool_call(
     grant_profile_id: Option<&str>,
     token_id: Option<&str>,
     home_graph_id: Option<&str>,
+    key_graph_ids: &[String],
     role: crate::cell_graph_boundary::CellRole,
 ) -> McpRpcResponse {
     if let Some(error) = mcp_scope_error(token_scopes, id.clone(), "mcp.tools.call") {
@@ -36,38 +75,117 @@ pub(crate) async fn handle_mcp_tool_call(
         .get("name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    let mut arguments = params
+    let arguments = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    if !mcp_tool_allowed_for_grant_profile(name, grant_profile_id) {
-        return mcp_error(id, -32602, tool_outside_profile_message(name));
+    let caller = McpCaller {
+        token_scopes,
+        grant_profile_id,
+        token_id,
+        home_graph_id,
+        key_graph_ids,
+        role,
+    };
+    // A compact or minimal key speaks its kit's tools; the kit's adapters
+    // call the full tools through `run_mcp_tool`.
+    if let Some(kit) = crate::mcp_kits::Kit::for_profile(grant_profile_id) {
+        return match crate::mcp_kits::call(state, &caller, kit, name, arguments).await {
+            Ok(text) => mcp_success(id, crate::mcp_kits::text_result(&text, false)),
+            Err(crate::mcp_kits::KitError::Told(text)) => {
+                mcp_success(id, crate::mcp_kits::text_result(&text, true))
+            }
+            Err(crate::mcp_kits::KitError::Refused(refusal)) => refusal.into_response(id),
+        };
     }
-    // Validate the caller's names BEFORE injecting server-owned arguments and
-    // before any handler can enqueue a mutation. Never silently drop a typo.
-    if let Err(error) = crate::mcp_argument_validation::validate_argument_names(name, &arguments) {
-        return mcp_error(id, -32602, error);
-    }
+    // A full tool may be called by the name it is listed under or by the
+    // code's own (mcp_tool_names). After the kits: their names are their own.
+    let name = crate::mcp_tool_names::internal(name);
     let response_view = match crate::mcp_agent_presentation::ResponseView::from_params(&params) {
         Ok(view) => view,
         Err(error) => return mcp_error(id, -32602, error),
     };
+    match run_mcp_tool(state, &caller, name, arguments).await {
+        Ok(value) => mcp_success(id, response_view.envelope(name, value)),
+        // A refusal names tools as the list does.
+        Err(mut refusal) => {
+            refusal.message = crate::mcp_tool_names::in_prose(&refusal.message);
+            refusal.into_response(id)
+        }
+    }
+}
+
+/// Run one full tool for a caller: every check, then the handler.
+pub(crate) async fn run_mcp_tool(
+    state: &LoopbackState,
+    caller: &McpCaller<'_>,
+    name: &str,
+    mut arguments: serde_json::Value,
+) -> Result<serde_json::Value, ToolRefusal> {
+    let McpCaller {
+        token_scopes,
+        grant_profile_id,
+        token_id,
+        home_graph_id,
+        key_graph_ids,
+        role,
+    } = *caller;
+    if !mcp_tool_allowed_for_grant_profile(name, grant_profile_id) {
+        return Err(ToolRefusal::invalid(tool_outside_profile_message(name)));
+    }
+    // Validate the caller's names BEFORE injecting server-owned arguments and
+    // before any handler can enqueue a mutation. Never silently drop a typo.
+    crate::mcp_argument_validation::validate_argument_names(name, &arguments)
+        .map_err(ToolRefusal::invalid)?;
     inject_home_graph(name, &mut arguments, home_graph_id);
+    // A key limited to some graphs: the call is first made to name one
+    // concrete graph (a null selector is taken out, a call with no graph gets
+    // the key's home graph). No handler is left to choose a graph for such a
+    // key. This runs before the value check: a null on a required graphId is
+    // then the home graph, not a missing argument.
+    let key_class = state.cell_graph.key_tool_class(name);
+    crate::key_graph_limit::resolve_graph(
+        key_class,
+        name,
+        &mut arguments,
+        key_graph_ids,
+        home_graph_id,
+        crate::mcp_argument_schema::home_graph_key(name),
+    )
+    .map_err(ToolRefusal::invalid)?;
     crate::mcp_profile_defaults::apply_profile_geist_defaults(
         name,
         &mut arguments,
         grant_profile_id,
     );
-    if let Err(error) = crate::mcp_argument_schema::validate_argument_values(name, &arguments) {
-        return mcp_error(id, -32602, error);
-    }
+    crate::mcp_argument_schema::validate_argument_values(name, &arguments)
+        .map_err(ToolRefusal::invalid)?;
+    // A parameter this key's profile may not use is refused by name.
+    let own_name = crate::document_chronicle::current_actor()
+        .filter(|actor| actor.kind == crate::document_chronicle::ACTOR_KIND_AGENT)
+        .map(|actor| actor.name);
+    crate::mcp_parameter_gate::check_call(name, &arguments, grant_profile_id, token_id.is_none(), own_name.as_deref())
+        .map_err(ToolRefusal::invalid)?;
     if let Err(error) = state.cell_graph.authorize_mcp_role(name, role) {
-        return mcp_error(id, error.mcp_code(), error.mcp_message());
+        return Err(ToolRefusal { code: error.mcp_code(), message: error.mcp_message(), data: None });
     }
-    let required_scopes = match mcp_call_required_scopes(name, &arguments) {
-        Ok(scopes) => scopes,
-        Err(error) => return mcp_error(id, -32602, error),
-    };
+    // Every graph the arguments name, at any depth, must be one of the key's.
+    crate::key_graph_limit::authorize_call(key_class, name, &arguments, key_graph_ids)
+        .map_err(ToolRefusal::invalid)?;
+    // The digest shows the memories anchored to a document unless asked not
+    // to (Eschaton, 2026-12-04), so a key that may not recall is given the
+    // digest without them rather than refused.
+    // Anything but a true or false (absent, or an explicit null) is the default.
+    if name == "document_digest" && !arguments.get("includeMemories").is_some_and(serde_json::Value::is_boolean) {
+        let may_recall = mcp_tool_scopes("recall")
+            .iter()
+            .all(|scope| scope_refusal(token_scopes, scope).is_none());
+        if let Some(fields) = arguments.as_object_mut() {
+            fields.insert("includeMemories".to_string(), serde_json::json!(may_recall));
+        }
+    }
+    let required_scopes =
+        mcp_call_required_scopes(name, &arguments).map_err(ToolRefusal::invalid)?;
     if named_credential_would_guess_mutation_graph(
         name,
         &arguments,
@@ -82,36 +200,29 @@ pub(crate) async fn handle_mcp_tool_call(
             (true, false) => "call list_graphs and pass graph_id on each call",
             (false, _) => "pass graph_id on each call",
         };
-        return mcp_error(
-            id,
-            -32602,
-            format!("no home graph is set, so this write needs a graph: {how}"),
-        );
+        return Err(ToolRefusal::invalid(format!(
+            "no home graph is set, so this write needs a graph: {how}"
+        )));
     }
     for required_scope in required_scopes {
-        if let Some(error) = mcp_scope_error(token_scopes, id.clone(), required_scope) {
-            return error;
+        if let Some(refusal) = scope_refusal(token_scopes, required_scope) {
+            return Err(refusal);
         }
     }
 
     let Some(entry) = lookup(name) else {
-        return mcp_error(id, -32602, format!("unknown tool {name}"));
+        return Err(ToolRefusal::invalid(format!("unknown tool {name}")));
     };
-    let arguments = match state
+    let arguments = state
         .cell_graph
         .scope_mcp_arguments(name, arguments, &state.jobs)
-    {
-        Ok(arguments) => arguments,
-        Err(error) => return mcp_error(id, error.mcp_code(), error.mcp_message()),
-    };
+        .map_err(|error| ToolRefusal { code: error.mcp_code(), message: error.mcp_message(), data: None })?;
 
-    let prepared = match crate::mcp_inline_valuations::prepare(name, &arguments) {
-        Ok(prepared) => prepared,
-        Err(error) => return mcp_error(id, -32602, error),
-    };
+    let prepared =
+        crate::mcp_inline_valuations::prepare(name, &arguments).map_err(ToolRefusal::invalid)?;
     if !prepared.ratings.is_empty() {
-        if let Some(error) = mcp_scope_error(token_scopes, id.clone(), "salience.write") {
-            return error;
+        if let Some(refusal) = scope_refusal(token_scopes, "salience.write") {
+            return Err(refusal);
         }
     }
     let arguments = &prepared.arguments;
@@ -122,6 +233,7 @@ pub(crate) async fn handle_mcp_tool_call(
         // labels refine it. Rememberer is provenance, never an argument claim.
         credential_actor: memory_credential_actor(),
         token_id: token_id.map(str::to_string),
+        developer: crate::mcp_parameter_gate::may_use_gated(grant_profile_id, token_id.is_none()),
     };
     // The dispatcher boundary is no longer lossy about KIND-adjacent meaning:
     // every registry handler returns `AppResult<Value>`; the message stays
@@ -137,11 +249,12 @@ pub(crate) async fn handle_mcp_tool_call(
 
     match result {
         Ok(mut value) => {
+            crate::key_graph_limit::shape_result(name, &mut value, key_graph_ids, home_graph_id);
             crate::mcp_inline_valuations::apply(state.app.clone(), name, &prepared, &mut value)
                 .await;
-            mcp_success(id, response_view.envelope(name, value))
+            Ok(value)
         }
-        Err(error) => tool_failure_response(id, error),
+        Err(error) => Err(tool_failure(error)),
     }
 }
 
@@ -256,12 +369,17 @@ fn inject_home_graph(name: &str, arguments: &mut serde_json::Value, home_graph_i
 /// JSON-RPC code stays `-32000` so no client's envelope handling changes.
 /// Factored out of [`handle_mcp_tool_call`] so it is unit-testable without a
 /// full `LoopbackState`/tool registry.
+fn tool_failure(error: crate::app_error::AppError) -> ToolRefusal {
+    let data = error.code().map(|code| serde_json::json!({ "code": code }));
+    ToolRefusal { code: -32000, message: error.message(), data }
+}
+
+#[cfg(test)]
 fn tool_failure_response(
     id: Option<serde_json::Value>,
     error: crate::app_error::AppError,
 ) -> McpRpcResponse {
-    let data = error.code().map(|code| serde_json::json!({ "code": code }));
-    mcp_error_with_data(id, -32000, error.message(), data)
+    tool_failure(error).into_response(id)
 }
 
 fn mcp_call_required_scopes(

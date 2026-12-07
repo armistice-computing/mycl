@@ -11,6 +11,11 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+/// How many notes recall shows when not told, and attune with it (Eschaton,
+/// 2026-12-04: "attune should follow recall in each instance"). The kits and
+/// Mu have their own (mcp_profile_defaults).
+pub(crate) const DEFAULT_RECALL_MEMORIES: usize = 8;
+
 pub(super) fn mcp_local_recent_document_recall(
     documents: &[DocumentRecord],
     limit: usize,
@@ -154,7 +159,7 @@ fn shared_memory_recall(
     let offset = if document_id.is_some() { mcp_arg_usize(arguments, &["offset"], 0) } else { 0 };
     let number = mcp_arg_u64(arguments, &["number"]);
     let query = mcp_arg_string(arguments, &["query"]);
-    let limit = mcp_arg_usize(arguments, &["limit"], 8).clamp(0, 100);
+    let limit = mcp_arg_usize(arguments, &["limit"], DEFAULT_RECALL_MEMORIES).clamp(0, 100);
     // Validated at the public entrypoint. This is provenance filtering, not auth;
     // preserve the supplied string exactly rather than case-folding/trimming it.
     let rememberer = arguments

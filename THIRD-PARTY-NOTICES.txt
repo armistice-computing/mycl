@@ -1,9 +1,9 @@
 THIRD-PARTY NOTICES FOR MYCL
 
 Made by scripts/third-party-notices.py. Do not edit by hand: run the script.
-Cargo.lock sha256: 8bb12c33b6cf680dd00acf5c774f71d58031684e34a35aa40f5cd207a23b7e32
-Shrubbery commit: a23c71c69bd8da77525ff7587fe9c640f1a8fd57
-Shrubbery pnpm-lock.yaml sha256: 7bbfa3d81470881553a900f94ede27fdb56f42c31aa56afd17c238ca865bfc8c
+Cargo.lock sha256: 03089e99b12bbd7384cce2cd35bba659109e8535e952fbb20583cb2caa013d31
+Shrubbery commit: c83717601e9d5c080322ccf2d601194139fb5a42
+Shrubbery pnpm-lock.yaml sha256: dbef84365e7710ce7c6708b6830611f995d3d1ef4e96d330b9a22120dae49c2d
 Hand-kept notices sha256: 4e121b4a10e8e3db942b5502b977aaa7496f59128704d54ae0d7c27195e0f1be
 
 Mycl itself is under the PolyForm Noncommercial License 1.0.0 (see LICENSE.txt and

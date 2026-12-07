@@ -3,7 +3,6 @@ use crate::{
     loopback_state::LoopbackState,
     mcp_rpc_protocol::{mcp_error, mcp_scope_error, mcp_success, McpRpcRequest, McpRpcResponse},
     mcp_tool_dispatch::handle_mcp_tool_call,
-    mcp_tool_registry::mcp_tools_list_result_for_boundary,
 };
 use axum::{
     extract::{Extension, State},
@@ -63,6 +62,7 @@ pub(super) async fn loopback_mcp(
             authorization.grant_profile_id.as_deref(),
             authorization.token_id.as_deref(),
             authorization.home_graph_id.as_deref(),
+            &authorization.graph_ids,
             role,
         )
         .await,
@@ -77,6 +77,7 @@ async fn handle_mcp_request(
     grant_profile_id: Option<&str>,
     token_id: Option<&str>,
     home_graph_id: Option<&str>,
+    key_graph_ids: &[String],
     role: crate::cell_graph_boundary::CellRole,
 ) -> McpRpcResponse {
     if request.jsonrpc.as_deref() != Some("2.0") {
@@ -89,12 +90,28 @@ async fn handle_mcp_request(
             {
                 return error;
             }
+            // A compact or minimal key is welcomed in its kit's own words.
+            if let Some(kit) = crate::mcp_kits::Kit::for_profile(grant_profile_id) {
+                return mcp_success(
+                    request.id,
+                    serde_json::json!({
+                        "protocolVersion": "2025-03-26",
+                        "serverInfo": {
+                            "name": crate::mcp_welcome::MCP_SERVER_NAME,
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                        "capabilities": { "tools": {} },
+                        "instructions": crate::mcp_kits::instructions_for(kit, token_scopes),
+                    }),
+                );
+            }
             // The welcome names only tools this key can call.
             let callable = crate::mcp_tool_registry::mcp_tool_names_for_boundary(
                 &state.cell_graph,
                 role,
                 token_scopes,
                 grant_profile_id,
+                key_graph_ids,
             );
             mcp_success(
                 request.id,
@@ -118,16 +135,42 @@ async fn handle_mcp_request(
             {
                 return error;
             }
-            mcp_success(
-                request.id,
-                serde_json::to_value(mcp_tools_list_result_for_boundary(
-                    &state.cell_graph,
-                    role,
-                    token_scopes,
-                    grant_profile_id,
-                ))
-                .expect("McpToolsListResult always serializes"),
-            )
+            // A compact or minimal key is shown its kit, not the catalog.
+            if let Some(kit) = crate::mcp_kits::Kit::for_profile(grant_profile_id) {
+                return mcp_success(
+                    request.id,
+                    serde_json::json!({ "tools": crate::mcp_kits::tools_for(kit, key_graph_ids, token_scopes) }),
+                );
+            }
+            let mut listed = serde_json::to_value(crate::mcp_tool_registry::mcp_tools_list_result_for_caller(
+                &state.cell_graph,
+                role,
+                token_scopes,
+                grant_profile_id,
+                key_graph_ids,
+                token_id.is_none(),
+            ))
+            .expect("McpToolsListResult always serializes");
+            // Each tool under the name agents see (mcp_tool_names); the code
+            // and its tests keep their own. A tool merged into one the list
+            // shows is left off (still callable by its name).
+            if let Some(tools) = listed["tools"].as_array_mut() {
+                let names: Vec<String> = tools
+                    .iter()
+                    .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+                    .collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                tools.retain(|tool| {
+                    let name = tool.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    !crate::mcp_tool_names::merged_away(name, &names)
+                });
+            }
+            for tool in listed["tools"].as_array_mut().into_iter().flatten() {
+                if let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) {
+                    tool["name"] = serde_json::Value::String(crate::mcp_tool_names::shown(name).to_string());
+                }
+            }
+            mcp_success(request.id, listed)
         }
         "tools/call" => {
             handle_mcp_tool_call(
@@ -138,6 +181,7 @@ async fn handle_mcp_request(
                 grant_profile_id,
                 token_id,
                 home_graph_id,
+                key_graph_ids,
                 role,
             )
             .await
@@ -252,6 +296,8 @@ mod tests {
                     grant_profile_id: Some(profile.to_string()),
                     scopes: None,
                     expires_in_days: None,
+                    graph_ids: None,
+                    kit_access: None,
                 },
             )
             .expect("create named token");
@@ -262,7 +308,7 @@ mod tests {
         assert_eq!(full["result"]["serverInfo"]["name"], "mycl-local");
         let welcome = full["result"]["instructions"].as_str().expect("instructions");
         assert!(welcome.starts_with("Mycl is a local knowledge graph"), "{welcome}");
-        assert!(welcome.contains("call list_graphs, then set_home_graph."), "{welcome}");
+        assert!(welcome.contains("call graph_list, then graph_switch."), "{welcome}");
         assert!(welcome.contains("- Song (music and sing)"), "{welcome}");
 
         let read_only = initialize_as(&state, &tokens["read-only"]).await;
@@ -291,6 +337,8 @@ mod tests {
                 grant_profile_id: Some("read-only".to_string()),
                 scopes: None,
                 expires_in_days: None,
+                graph_ids: None,
+                kit_access: None,
             },
         )
         .expect("create named token");
@@ -343,7 +391,7 @@ mod tests {
         assert_eq!(body["error"]["code"], -32602);
         assert_eq!(
             body["error"]["message"],
-            "this key doesn't allow write_document; the graph's owner can issue a key that does"
+            "this key doesn't allow doc_write; the graph's owner can issue a key that does"
         );
 
         std::env::remove_var("GARDEN_PROFILE_DIR");

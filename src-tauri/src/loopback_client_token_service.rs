@@ -50,12 +50,26 @@ pub(crate) fn create_client_token_as(
         grant_profile_id,
         scopes,
         expires_in_days,
+        graph_ids,
+        kit_access,
     } = input;
     let label = label
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "Loopback client".to_string());
-    let (grant_profile_id, scopes) = resolve_requested_scopes(grant_profile_id, scopes)?;
+    let (grant_profile_id, scopes) = resolve_requested_scopes(grant_profile_id, scopes, kit_access)?;
+    let granted = crate::key_graph_limit::normalize_graph_ids(graph_ids, |graph_id| {
+        crate::graph_service::read_graph_record(app, graph_id)
+            .map(|(_, graph)| graph.incarnation_id)
+            .map_err(crate::app_error::AppError::message)
+    })?;
+    let (graph_ids, graph_incarnations): (Vec<String>, Vec<String>) = granted.into_iter().unzip();
+    // A kit has no tool that names a graph, and none to choose one unless
+    // the key has several: a compact or minimal key with no graph could read
+    // the default graph and write nowhere. So it is made with its graphs.
+    if graph_ids.is_empty() && crate::mcp_kits::Kit::for_profile(grant_profile_id.as_deref()).is_some() {
+        return Err("a compact or minimal key works only in the graphs it is given: pick at least one graph for it".to_string());
+    }
     let now = epoch_millis();
     let expires_at = expires_at_from_days(now, expires_in_days)?;
     let token = format!("sophia-lb-{}", Uuid::new_v4().simple());
@@ -65,6 +79,8 @@ pub(crate) fn create_client_token_as(
         token_hash: hash_loopback_token(&token),
         grant_profile_id,
         scopes,
+        graph_ids,
+        graph_incarnations,
         home_graph_id: None,
         home_graph_set_at: None,
         created_at: now.to_string(),
@@ -171,6 +187,9 @@ pub(crate) fn reissue_client_token_as(
             token_hash: token_hash.clone(),
             grant_profile_id: old.grant_profile_id.clone(),
             scopes: old.scopes.clone(),
+            // A re-issued key is the same key with a new secret: it keeps its graphs.
+            graph_ids: old.graph_ids.clone(),
+            graph_incarnations: old.graph_incarnations.clone(),
             home_graph_id: None,
             home_graph_set_at: None,
             created_at: now.to_string(),
@@ -233,6 +252,11 @@ pub(crate) fn resolve_loopback_client_token_authorization(
         &store,
         token,
         epoch_millis(),
+        &|graph_id| {
+            crate::graph_service::read_graph_record(app, graph_id)
+                .ok()
+                .and_then(|(_, graph)| graph.incarnation_id)
+        },
     ))
 }
 
@@ -245,13 +269,34 @@ fn resolve_stored_token_authorization(
     store: &LoopbackClientTokenStore,
     token: &str,
     now: u128,
+    current_incarnation: &dyn Fn(&str) -> Option<String>,
 ) -> Option<ResolvedLoopbackClientToken> {
     let token_hash = hash_loopback_token(token);
-    store
+    let record = store
         .tokens
         .iter()
         .find(|record| token_record_matches(record, &token_hash, now))
-        .filter(|record| !record_requires_reissue(record))
+        .filter(|record| !record_requires_reissue(record))?;
+    // A limited key holds the graphs it was given while they are the same
+    // graphs. With none left it is not a key: an empty list would otherwise
+    // read as "no limit".
+    let graph_ids = if record.graph_ids.is_empty() {
+        Vec::new()
+    } else {
+        // A graph with no incarnation recorded beside it holds nothing.
+        let granted: Vec<(String, String)> = record
+            .graph_ids
+            .iter()
+            .enumerate()
+            .map(|(index, graph_id)| (graph_id.clone(), record.graph_incarnations.get(index).cloned().unwrap_or_default()))
+            .collect();
+        let live = crate::key_graph_limit::live_graph_ids(&granted, current_incarnation);
+        if live.is_empty() {
+            return None;
+        }
+        live
+    };
+    Some(record)
         .map(|record| ResolvedLoopbackClientToken {
             token_id: record.token_id.clone(),
             label: record.label.clone(),
@@ -264,7 +309,13 @@ fn resolve_stored_token_authorization(
                 &record.scopes,
             ),
             scopes: record.scopes.clone(),
-            home_graph_id: active_home_graph(record, now),
+            home_graph_id: if graph_ids.is_empty() {
+                active_home_graph(record, now)
+            } else {
+                // A limited key's home graph does not expire and is always one of its graphs.
+                crate::key_graph_limit::home_graph(&graph_ids, record.home_graph_id.as_deref())
+            },
+            graph_ids,
         })
 }
 
@@ -312,6 +363,12 @@ fn update_home_graph_record(
     if !token_record_matches(record, &record.token_hash, now) || record_requires_reissue(record) {
         return Err("loopback client token is inactive or requires reissue".to_string());
     }
+    if let Some(graph_id) = normalized.as_deref() {
+        // The dispatcher refuses this first; the store refuses it again.
+        if !record.graph_ids.is_empty() && !record.graph_ids.iter().any(|known| known == graph_id) {
+            return Err(crate::key_graph_limit::graph_not_found(graph_id));
+        }
+    }
     record.home_graph_id = normalized.clone();
     record.home_graph_set_at = normalized.as_ref().map(|_| now.to_string());
     Ok(normalized)
@@ -356,12 +413,12 @@ mod tests {
             // Exercise the persisted representation, without any profile access.
             let bytes = serde_json::to_vec(&store).unwrap();
             let loaded = serde_json::from_slice(&bytes).unwrap();
-            assert!(resolve_stored_token_authorization(&loaded, "test-secret", 1000).is_none());
+            assert!(resolve_stored_token_authorization(&loaded, "test-secret", 1000, &|_| None).is_none());
             assert_eq!(serde_json::to_vec(&loaded).unwrap(), bytes);
         }
         let mut store = stored_token();
         store.tokens[0].grant_profile_id = Some("session-all".into());
-        assert!(resolve_stored_token_authorization(&store, "test-secret", 1000).is_none());
+        assert!(resolve_stored_token_authorization(&store, "test-secret", 1000, &|_| None).is_none());
     }
 
     #[test]
@@ -369,7 +426,7 @@ mod tests {
         for profile in [None, Some("read-only"), Some("hivemind")] {
             let mut store = stored_token();
             store.tokens[0].grant_profile_id = profile.map(str::to_string);
-            let auth = resolve_stored_token_authorization(&store, "test-secret", 1999).unwrap();
+            let auth = resolve_stored_token_authorization(&store, "test-secret", 1999, &|_| None).unwrap();
             assert_eq!(auth.scopes, store.tokens[0].scopes);
             // A scope-only key whose scopes sit inside garden's is read as a
             // garden key (the ceiling, 2026-10-30); a profiled key keeps its own.
@@ -378,10 +435,10 @@ mod tests {
                 other => other,
             };
             assert_eq!(auth.grant_profile_id.as_deref(), expected);
-            assert!(resolve_stored_token_authorization(&store, "wrong-secret", 1999).is_none());
-            assert!(resolve_stored_token_authorization(&store, "test-secret", 2000).is_none());
+            assert!(resolve_stored_token_authorization(&store, "wrong-secret", 1999, &|_| None).is_none());
+            assert!(resolve_stored_token_authorization(&store, "test-secret", 2000, &|_| None).is_none());
             store.tokens[0].revoked_at = Some("1000".into());
-            assert!(resolve_stored_token_authorization(&store, "test-secret", 1999).is_none());
+            assert!(resolve_stored_token_authorization(&store, "test-secret", 1999, &|_| None).is_none());
         }
     }
 
@@ -392,7 +449,7 @@ mod tests {
         let mut store = stored_token();
         store.tokens[0].grant_profile_id = None;
         store.tokens[0].scopes.push("rdf.update".into());
-        let auth = resolve_stored_token_authorization(&store, "test-secret", 1999).unwrap();
+        let auth = resolve_stored_token_authorization(&store, "test-secret", 1999, &|_| None).unwrap();
         assert_eq!(auth.grant_profile_id, None);
     }
 
@@ -452,6 +509,8 @@ mod tests {
             token_hash: "hash".to_string(),
             grant_profile_id: Some("hivemind".to_string()),
             scopes: vec![],
+            graph_ids: Vec::new(),
+            graph_incarnations: Vec::new(),
             home_graph_id: home_graph_id.map(str::to_string),
             home_graph_set_at: set_at.map(|value| value.to_string()),
             created_at: "0".to_string(),

@@ -41,6 +41,9 @@ pub(crate) struct AuthorizedLoopbackToken {
     pub(crate) grant_profile_id: Option<String>,
     pub(crate) token_id: Option<String>,
     pub(crate) home_graph_id: Option<String>,
+    /// The graphs a limited key may work in; empty for the owner and for
+    /// every key with no limit. See `key_graph_limit`.
+    pub(crate) graph_ids: Vec<String>,
 }
 
 fn loopback_token_authorization(
@@ -68,6 +71,7 @@ fn loopback_token_authorization(
             grant_profile_id: None,
             token_id: None,
             home_graph_id: None,
+            graph_ids: Vec::new(),
         });
     }
     match resolve_loopback_client_token_authorization(&state.app, token) {
@@ -77,6 +81,7 @@ fn loopback_token_authorization(
             grant_profile_id: auth.grant_profile_id,
             token_id: Some(auth.token_id),
             home_graph_id: auth.home_graph_id,
+            graph_ids: auth.graph_ids,
         }),
         Ok(None) => Err(loopback_error(
             StatusCode::UNAUTHORIZED,
@@ -170,6 +175,18 @@ pub(crate) fn authorized_loopback_token(
     required_scopes: &[&str],
 ) -> Result<AuthorizedLoopbackToken, Response> {
     let authorization = loopback_token_authorization(headers, state)?;
+    // A key limited to some graphs reaches them through its MCP tools only:
+    // no REST route is checked against its graphs, so none is open to it.
+    if required_scopes.is_empty() && !authorization.graph_ids.is_empty()
+        || required_scopes
+            .iter()
+            .any(|scope| crate::key_graph_limit::rest_scope_refused(&authorization.graph_ids, scope))
+    {
+        return Err(loopback_error(
+            StatusCode::FORBIDDEN,
+            crate::key_graph_limit::REST_REFUSAL,
+        ));
+    }
     if let Some(scope) = required_scopes
         .iter()
         .find(|scope| profile_rest_scope_refused(authorization.grant_profile_id.as_deref(), scope))
@@ -202,6 +219,9 @@ pub(crate) fn loopback_token_has_scope(
     required_scope: &str,
 ) -> Result<bool, Response> {
     let authorization = loopback_token_authorization(headers, state)?;
+    if crate::key_graph_limit::rest_scope_refused(&authorization.graph_ids, required_scope) {
+        return Ok(false);
+    }
     if profile_rest_scope_refused(authorization.grant_profile_id.as_deref(), required_scope) {
         return Ok(false);
     }
@@ -218,6 +238,8 @@ pub(crate) fn profile_rest_scope_refused(grant_profile_id: Option<&str>, scope: 
         grant_profile_id,
         Some(crate::loopback_token_grants::MU_PROFILE_ID)
             | Some(crate::loopback_token_grants::GARDEN_PROFILE_ID)
+            | Some(crate::loopback_token_grants::MINIMAL_PROFILE_ID)
+            | Some(crate::loopback_token_grants::COMPACT_PROFILE_ID)
     ) && !(scope.ends_with(".read")
         || matches!(scope, "mcp.tools.call" | "rdf.query" | "rdf.dump"))
 }

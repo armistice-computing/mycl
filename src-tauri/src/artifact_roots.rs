@@ -214,11 +214,23 @@ pub(crate) fn authorize(
     graph_id: &str,
     requested: &Path,
 ) -> Result<Authorized, RootsDenial> {
-    let graph_dir = existing_graph_dir(app, graph_id).map_err(RootsDenial::Denied)?;
-    let roots = read_roots(&graph_dir);
-    let profile = profile_dir(app).map_err(RootsDenial::Denied)?;
-    let profile = std::fs::canonicalize(&profile).unwrap_or(profile);
-    authorize_against_excluding(&roots, requested, Some(&profile))
+    // Refuse first off Unix, so the person hears why (not "no allowed roots"
+    // before they add one, then this after). open_walk refuses there too.
+    #[cfg(not(unix))]
+    {
+        let _ = (app, graph_id, requested);
+        Err(RootsDenial::Denied(
+            "file references are not yet supported on this platform".to_string(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let graph_dir = existing_graph_dir(app, graph_id).map_err(RootsDenial::Denied)?;
+        let roots = read_roots(&graph_dir);
+        let profile = profile_dir(app).map_err(RootsDenial::Denied)?;
+        let profile = std::fs::canonicalize(&profile).unwrap_or(profile);
+        authorize_against_excluding(&roots, requested, Some(&profile))
+    }
 }
 
 pub(crate) fn authorize_against(
@@ -510,18 +522,15 @@ fn open_walk(root: &Path, relative: &Path) -> Result<File, RootsDenial> {
     Ok(current)
 }
 
+/// Not supported off Unix yet. A name-based check here cannot stop a
+/// directory in the path being swapped for a junction after `authorize`, so
+/// the fence would claim more than it holds (graph doc "Windows build
+/// readiness", W2). Refuse until a handle-based check exists.
 #[cfg(not(unix))]
-fn open_walk(root: &Path, relative: &Path) -> Result<File, RootsDenial> {
-    let path = root.join(relative);
-    let metadata = std::fs::symlink_metadata(&path)
-        .map_err(|error| RootsDenial::Missing(format!("{}: {error}", path.display())))?;
-    if !metadata.is_file() {
-        return Err(RootsDenial::Denied(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    File::open(&path).map_err(|error| RootsDenial::Denied(format!("{}: {error}", path.display())))
+fn open_walk(_root: &Path, _relative: &Path) -> Result<File, RootsDenial> {
+    Err(RootsDenial::Denied(
+        "file references are not yet supported on this platform".to_string(),
+    ))
 }
 
 /// The settings page's view: the roots and whether the file was readable.

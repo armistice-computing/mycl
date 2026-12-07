@@ -74,9 +74,13 @@ pub(super) struct McpToolsListResult {
 }
 
 pub(super) fn mcp_tools_list_result() -> McpToolsListResult {
+    // The catalog never spells a wire kind: it marks the places, and the
+    // words come from the list the wire check itself reads.
+    let catalog = include_str!("mcp_tool_catalog.json")
+        .replace("{wire_kinds_by_question}", &crate::wire_predicates::wire_kinds_by_question())
+        .replace("{wire_kind_names}", &crate::wire_predicates::wire_predicate_names());
     let mut envelope: McpToolsListResult =
-        serde_json::from_str(include_str!("mcp_tool_catalog.json"))
-            .expect("embedded MCP tool catalog must be valid JSON");
+        serde_json::from_str(&catalog).expect("embedded MCP tool catalog must be valid JSON");
     attach_mcp_scope_metadata(&mut envelope.tools);
     envelope
 }
@@ -86,6 +90,21 @@ pub(super) fn mcp_tools_list_result_for_boundary(
     role: crate::cell_graph_boundary::CellRole,
     token_scopes: &[String],
     grant_profile_id: Option<&str>,
+    key_graph_ids: &[String],
+) -> McpToolsListResult {
+    mcp_tools_list_result_for_caller(boundary, role, token_scopes, grant_profile_id, key_graph_ids, false)
+}
+
+/// The list one caller is shown. `is_owner` is true for the caller with no
+/// key (the app's own token), who is shown the parameters kept for the owner
+/// and developer keys (`mcp_parameter_gate`).
+pub(super) fn mcp_tools_list_result_for_caller(
+    boundary: &crate::cell_graph_boundary::CellGraphBoundary,
+    role: crate::cell_graph_boundary::CellRole,
+    token_scopes: &[String],
+    grant_profile_id: Option<&str>,
+    key_graph_ids: &[String],
+    is_owner: bool,
 ) -> McpToolsListResult {
     let mut envelope = mcp_tools_list_result();
     envelope.tools.retain(|tool| {
@@ -95,10 +114,179 @@ pub(super) fn mcp_tools_list_result_for_boundary(
                 boundary.mcp_tool_visible_for_role(name, role)
                     && mcp_tool_allowed_for_grant_profile(name, grant_profile_id)
                     && mcp_tool_visible_for_scopes(name, token_scopes)
+                    && crate::key_graph_limit::tool_visible(
+                        boundary.key_tool_class(name),
+                        name,
+                        key_graph_ids,
+                    )
             })
     });
     withhold_pointers_to_absent_tools(&mut envelope.tools);
+    for tool in &mut envelope.tools {
+        let name = tool.get("name").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+        if let Some(schema) = tool.get_mut("inputSchema") {
+            show_one_spelling(schema);
+            crate::mcp_parameter_gate::hide_from_list(&name, schema, grant_profile_id, is_owner);
+        }
+    }
+    serve_in_reading_order(&mut envelope.tools);
     envelope
+}
+
+/// The order the tools are listed in: the Geist first, then finding, reading,
+/// writing, wires, organizing, files and graphs, so tools about one thing
+/// stand together and the list opens with who the reader is here. A tool not
+/// named here keeps its catalog order, after these.
+const READING_ORDER: &[&str] = &[
+    "attune", "get_user_location", "music", "sing", "remember", "recall", "diary", "read_diary", "value",
+    "get_important_blocks", "document_digest",
+    "get_workspace", "list_documents", "search", "search_documents", "search_blocks",
+    "read_document", "read_blocks", "get_block", "query_blocks", "get_document_history", "read_document_at_snapshot",
+    "write_document", "create_document", "insert_blocks", "edit_block_text", "update_blocks", "delete_blocks",
+    "find_replace", "edit_comment", "make_document_editable",
+    "create_wires", "get_wires", "traverse_wires", "list_wire_predicates", "refresh_wires",
+    "create_folder", "move_documents", "move_folder", "rename", "delete", "delete_document",
+    "read_artifact", "reference_artifact", "upload_artifact", "ingest_artifact", "list_artifact_kinds",
+    "list_graphs", "set_home_graph", "create_graph", "duplicate_graph",
+];
+
+fn serve_in_reading_order(tools: &mut [serde_json::Value]) {
+    let place = |tool: &serde_json::Value| {
+        let name = tool.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+        READING_ORDER.iter().position(|listed| *listed == name).unwrap_or(READING_ORDER.len())
+    };
+    // Stable: tools with no place keep the order the catalog gave them.
+    tools.sort_by_key(place);
+}
+
+fn spelling_key(name: &str) -> String {
+    name.chars().filter(|c| *c != '_').flat_map(char::to_lowercase).collect()
+}
+
+fn is_second_spelling(property: &serde_json::Value) -> bool {
+    property.get("x-garden-alias-for").is_some()
+        || property
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.starts_with("Compatibility spelling"))
+}
+
+/// The parameter this one is another word for: named by `x-garden-alias-for`,
+/// or by a description that begins "Compatibility spelling of NAME".
+fn alias_of(property: &serde_json::Value) -> Option<String> {
+    if let Some(canonical) = property.get("x-garden-alias-for").and_then(serde_json::Value::as_str) {
+        return Some(canonical.to_string());
+    }
+    let text = property.get("description")?.as_str()?.strip_prefix("Compatibility spelling of ")?;
+    let name: String = text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The schema a client is SHOWN: each parameter under one spelling. The
+/// catalog lists most parameters twice (`graphId` and `graph_id`), and a
+/// third of the list was the second copies. Both spellings are still
+/// accepted: validation and the handlers read the catalog, not this.
+///
+/// In each group of names that differ only by underscores and case, the
+/// camelCase name is shown, with the schema of the member that is not marked
+/// as a compatibility spelling. A parameter marked as an alias of another
+/// (`attributes` for `attrs`) is not shown. `required` names what is shown.
+/// Applied to nested objects and array items too.
+fn show_one_spelling(schema: &mut serde_json::Value) {
+    use serde_json::Value;
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        let names: Vec<String> = properties.keys().cloned().collect();
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for name in &names {
+            match groups.iter_mut().find(|group| spelling_key(&group[0]) == spelling_key(name)) {
+                Some(group) => group.push(name.clone()),
+                None => groups.push(vec![name.clone()]),
+            }
+        }
+        // The parameters are written out again in the order the catalog gave
+        // them, each group at the place of its first member.
+        let mut in_order = serde_json::Map::new();
+        for group in &groups {
+            let shown = group.iter().find(|name| !name.contains('_')).unwrap_or(&group[0]).clone();
+            let source = group.iter().find(|name| !is_second_spelling(&properties[name.as_str()])).unwrap_or(&shown).clone();
+            for name in group.iter().filter(|name| **name != shown) {
+                renamed.push((name.clone(), shown.clone()));
+            }
+            in_order.insert(shown, properties[source.as_str()].clone());
+        }
+        *properties = in_order;
+        // An alias under another word altogether, when its canonical name is there.
+        let aliases: Vec<(String, String)> = properties
+            .iter()
+            .filter_map(|(name, property)| Some((name.clone(), alias_of(property)?)))
+            .filter(|(_, canonical)| properties.contains_key(canonical) || renamed.iter().any(|(old, _)| old == canonical))
+            .collect();
+        properties.retain(|name, _| !aliases.iter().any(|(alias, _)| alias == name));
+        for (name, canonical) in aliases {
+            let shown = renamed.iter().find(|(old, _)| *old == canonical).map(|(_, new)| new.clone()).unwrap_or(canonical);
+            renamed.push((name, shown));
+        }
+        for property in properties.values_mut() {
+            show_one_spelling(property);
+        }
+    }
+    let shown_names = |names: &[Value]| -> Vec<Value> {
+        let mut shown: Vec<Value> = Vec::new();
+        for entry in names {
+            let name = entry.as_str().unwrap_or_default();
+            let name = renamed.iter().find(|(old, _)| old == name).map(|(_, new)| new.as_str()).unwrap_or(name);
+            if !shown.iter().any(|seen| seen == name) {
+                shown.push(Value::String(name.to_string()));
+            }
+        }
+        shown
+    };
+    // "One of these spellings is required" (`allOf` of `anyOf`/`oneOf`, as
+    // write_document has) names what is shown too. A choice that is left with
+    // one way to meet it is a plain requirement.
+    let mut plainly_required: Vec<Value> = Vec::new();
+    if let Some(all) = schema.get_mut("allOf").and_then(Value::as_array_mut) {
+        for entry in all.iter_mut() {
+            for keyword in ["anyOf", "oneOf"] {
+                let Some(choices) = entry.get_mut(keyword).and_then(Value::as_array_mut) else { continue };
+                let mut kept: Vec<Value> = Vec::new();
+                for mut choice in choices.drain(..) {
+                    if let Some(names) = choice.get("required").and_then(Value::as_array).map(|names| shown_names(names)) {
+                        choice["required"] = Value::Array(names);
+                    }
+                    if !kept.contains(&choice) {
+                        kept.push(choice);
+                    }
+                }
+                *choices = kept;
+            }
+        }
+        all.retain(|entry| {
+            let only = ["anyOf", "oneOf"].iter().find_map(|keyword| entry.get(*keyword).and_then(Value::as_array)).filter(|choices| {
+                entry.as_object().is_some_and(|object| object.len() == 1)
+                    && choices.len() == 1
+                    && choices[0].as_object().is_some_and(|choice| choice.len() == 1 && choice.contains_key("required"))
+            });
+            match only {
+                Some(choices) => {
+                    plainly_required.extend(choices[0]["required"].as_array().cloned().unwrap_or_default());
+                    false
+                }
+                None => true,
+            }
+        });
+    }
+    if schema.get("allOf").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        schema.as_object_mut().expect("a schema with allOf is an object").remove("allOf");
+    }
+    let required = schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+    if schema.get("required").is_some() || !plainly_required.is_empty() {
+        schema["required"] = Value::Array(shown_names(&[required, plainly_required].concat()));
+    }
+    if let Some(items) = schema.get_mut("items") {
+        show_one_spelling(items);
+    }
 }
 
 /// The names of the tools a key can call, for text that must not name others.
@@ -107,8 +295,9 @@ pub(super) fn mcp_tool_names_for_boundary(
     role: crate::cell_graph_boundary::CellRole,
     token_scopes: &[String],
     grant_profile_id: Option<&str>,
+    key_graph_ids: &[String],
 ) -> std::collections::HashSet<String> {
-    mcp_tools_list_result_for_boundary(boundary, role, token_scopes, grant_profile_id)
+    mcp_tools_list_result_for_boundary(boundary, role, token_scopes, grant_profile_id, key_graph_ids)
         .tools
         .iter()
         .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
@@ -263,7 +452,7 @@ mod tests {
             .get("tools")
             .and_then(serde_json::Value::as_array)
             .expect("tools array");
-        assert_eq!(tools.len(), 83);
+        assert_eq!(tools.len(), 84, "search joined 2026-12-04");
 
         let known_scopes = loopback_scope_keys()
             .into_iter()
@@ -369,11 +558,12 @@ mod tests {
             crate::cell_graph_boundary::CellRole::Owner,
             &token_scopes,
             None,
+            &[],
         ))
         .expect("desktop tools list serializes");
         let tools = result["tools"].as_array().expect("tools");
 
-        assert_eq!(tools.len(), 83);
+        assert_eq!(tools.len(), 84, "search joined 2026-12-04");
         assert!(tools.iter().any(|tool| tool["name"] == "read_document"));
         assert!(tools.iter().any(|tool| tool["name"] == "write_document"));
     }
@@ -390,6 +580,7 @@ mod tests {
             crate::cell_graph_boundary::CellRole::Owner,
             &token_scopes,
             None,
+            &[],
         ))
         .expect("cell tools list serializes");
         let names = result["tools"]
@@ -399,7 +590,12 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect::<BTreeSet<_>>();
 
-        assert_eq!(names.len(), 71);
+        // 73 since 2026-12-02: find_replace and refresh_wires had no class in
+        // the boundary policy and were kept out of a cell as unclassified;
+        // both are graph-scoped and are listed now.
+        assert_eq!(names.len(), 74, "search joined 2026-12-04");
+        assert!(names.contains("find_replace"));
+        assert!(names.contains("refresh_wires"));
         for denied in [
             "create_graph",
             "duplicate_graph",
@@ -443,6 +639,7 @@ mod tests {
                 crate::cell_graph_boundary::CellRole::Owner,
                 &scopes,
                 Some(profile_id),
+                &[],
             ))
             .expect("tools list serializes");
             let actual = result["tools"]
@@ -454,6 +651,189 @@ mod tests {
             let expected = expected.iter().copied().collect::<BTreeSet<_>>();
             assert_eq!(actual, expected, "profile {profile_id}");
         }
+    }
+
+    /// What a key of this profile is shown.
+    fn listed_for(profile_id: &str) -> Vec<serde_json::Value> {
+        let boundary = crate::cell_graph_boundary::CellGraphBoundary::for_test(None);
+        let grant = crate::loopback_token_grants::session_all_token_grant();
+        let profile = grant.grant_profiles.iter().find(|profile| profile.id == profile_id).expect("grant profile");
+        let scopes = profile.scopes.iter().map(|scope| (*scope).to_string()).collect::<Vec<_>>();
+        mcp_tools_list_result_for_boundary(&boundary, crate::cell_graph_boundary::CellRole::Owner, &scopes, Some(profile_id), &[]).tools
+    }
+
+    /// Every schema object in a listed schema: (path, the object).
+    fn schema_objects<'a>(schema: &'a serde_json::Value, path: String, out: &mut Vec<(String, &'a serde_json::Value)>) {
+        if schema.get("properties").is_some() {
+            out.push((path.clone(), schema));
+        }
+        for (name, property) in schema.get("properties").and_then(serde_json::Value::as_object).into_iter().flatten() {
+            schema_objects(property, format!("{path}.{name}"), out);
+        }
+        if let Some(items) = schema.get("items") {
+            schema_objects(items, format!("{path}[]"), out);
+        }
+    }
+
+    #[test]
+    fn a_listed_tool_shows_each_parameter_under_one_spelling() {
+        let catalog = mcp_tools_list_result().tools;
+        let listed = listed_for("developer");
+        assert_eq!(listed.len(), catalog.len(), "the developer profile is shown every tool");
+        let (mut shown, mut in_catalog) = (0usize, 0usize);
+        for tool in &listed {
+            let name = tool["name"].as_str().unwrap();
+            let full = catalog.iter().find(|entry| entry["name"] == name).unwrap();
+            in_catalog += full["inputSchema"]["properties"].as_object().map_or(0, |p| p.len());
+            let mut objects = Vec::new();
+            schema_objects(&tool["inputSchema"], name.to_string(), &mut objects);
+            for (path, object) in objects {
+                let properties = object["properties"].as_object().unwrap();
+                let mut seen = BTreeSet::new();
+                for (parameter, property) in properties {
+                    assert!(seen.insert(spelling_key(parameter)), "{path}: {parameter} is shown under two spellings");
+                    assert!(!is_second_spelling(property), "{path}.{parameter} is shown with a compatibility spelling's text");
+                    assert!(property.get("x-garden-alias-for").is_none(), "{path}.{parameter} is an alias and is shown");
+                }
+                for required in object["required"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+                    assert!(properties.contains_key(required), "{path}: required {required} is not a parameter that is shown");
+                }
+            }
+            // Nothing is invented: every top-level name shown is a name the catalog accepts.
+            for parameter in tool["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(parameter, _)| parameter) {
+                assert!(full["inputSchema"]["properties"].get(parameter).is_some(), "{name}.{parameter} is not in the catalog");
+            }
+            shown += tool["inputSchema"]["properties"].as_object().map_or(0, |p| p.len());
+        }
+        assert!(shown * 10 < in_catalog * 8, "second spellings were a quarter of the list: {shown} shown of {in_catalog}");
+        // No name that is not shown appears anywhere in a listed schema, in any keyword.
+        for tool in &listed {
+            let shown: BTreeSet<&str> = tool["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(name, _)| name.as_str()).collect();
+            fn required_names<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+                match value {
+                    serde_json::Value::Object(object) => {
+                        for (key, inner) in object {
+                            if key == "required" {
+                                out.extend(inner.as_array().into_iter().flatten().filter_map(serde_json::Value::as_str));
+                            } else if key != "properties" && key != "items" {
+                                required_names(inner, out);
+                            }
+                        }
+                    }
+                    serde_json::Value::Array(items) => items.iter().for_each(|inner| required_names(inner, out)),
+                    _ => {}
+                }
+            }
+            let mut named = Vec::new();
+            required_names(&tool["inputSchema"], &mut named);
+            for name in named {
+                assert!(shown.contains(name), "{}: a constraint names {name}, which is not shown", tool["name"]);
+            }
+        }
+        // write_document said "graph_id or graphId", "document_id or documentId", "content or tiptapJson or tiptap_json".
+        let write = &listed.iter().find(|tool| tool["name"] == "write_document").unwrap()["inputSchema"];
+        assert_eq!(write["required"], serde_json::json!(["graphId", "documentId"]));
+        assert_eq!(write["allOf"], serde_json::json!([{ "oneOf": [{ "required": ["content"] }, { "required": ["tiptapJson"] }] }]));
+        // The parameters keep the order the catalog wrote them in.
+        let wires = listed.iter().find(|tool| tool["name"] == "create_wires").unwrap();
+        let order: Vec<&String> = wires["inputSchema"]["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(order[..4], ["graphId", "sourceDocumentId", "sourceBlockId", "sourceMarkId"], "{order:?}");
+        // The spelling that was required under an underscore is shown, and required, in camelCase.
+        let rename = listed.iter().find(|tool| tool["name"] == "rename").unwrap();
+        assert_eq!(rename["inputSchema"]["required"], serde_json::json!(["graphId", "entityType", "newName"]));
+        let update = listed.iter().find(|tool| tool["name"] == "update_blocks").unwrap();
+        let edit = &update["inputSchema"]["properties"]["edits"]["items"];
+        assert_eq!(edit["required"], serde_json::json!(["blockId", "attrs"]));
+        assert!(edit["properties"].get("attributes").is_none() && edit["properties"].get("block_id").is_none(), "{edit}");
+    }
+
+    #[test]
+    fn the_wire_kinds_are_written_in_one_place() {
+        let kinds = crate::wire_predicates::builtin_wire_predicates();
+        assert_eq!(kinds.len(), 14);
+        // No source file that offers kinds to a model spells one out.
+        for (file, text) in [("mcp_tool_catalog.json", include_str!("mcp_tool_catalog.json")), ("mcp_kits.rs", include_str!("mcp_kits.rs"))] {
+            for (name, _, _) in &kinds {
+                // Five of the names are words no description uses for anything
+                // else, and a typed list of kinds would hold them. (requires,
+                // contains and the like are ordinary English in many
+                // descriptions; contradicts is also a field of a memory
+                // record; relatedTo is named in prose as the fallback.)
+                if !["flowsInto", "intensifiesWith", "consequenceOf", "exemplifies", "qualifies"].contains(name) {
+                    continue;
+                }
+                let typed = text.match_indices(name).any(|(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at + name.len()..].chars().next();
+                    !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                });
+                // The kits' own tests are below a marker and may name kinds.
+                let in_tests_only = file == "mcp_kits.rs" && !text.split("#[cfg(test)]").next().unwrap_or_default().contains(name);
+                assert!(!typed || in_tests_only, "{file} spells the wire kind {name}: take it from wire_predicates");
+            }
+        }
+        // What is served names all fourteen, grouped as the central list groups them.
+        let listed = listed_for("developer");
+        let wires = listed.iter().find(|tool| tool["name"] == "create_wires").unwrap();
+        let description = wires["description"].as_str().unwrap();
+        assert!(!description.contains('{'), "a placeholder was left in: {description}");
+        assert!(description.contains("What makes B real or possible? grounds, requires, enables, exemplifies."), "{description}");
+        assert!(description.contains("How are A and B ordered or arranged? contains, precedes, consequenceOf."), "{description}");
+        assert!(description.contains("Only when no closer word fits: relatedTo."), "{description}");
+        let parameter = wires["inputSchema"]["properties"]["predicate"]["description"].as_str().unwrap();
+        assert_eq!(parameter, format!("One of: {}. Absent means relatedTo.", crate::wire_predicates::wire_predicate_names()));
+        for kit in [crate::mcp_kits::Kit::Minimal, crate::mcp_kits::Kit::Compact] {
+            let tools = crate::mcp_kits::tools(kit, &[]);
+            let link = tools.iter().find(|tool| tool["name"] == "wire_link").unwrap();
+            assert!(link["description"].as_str().unwrap().ends_with(&crate::wire_predicates::wire_kinds_by_question()), "{link}");
+            let offered: Vec<&str> = link["inputSchema"]["properties"]["kind"]["enum"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+            assert_eq!(offered, kinds.iter().map(|(name, _, _)| *name).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_key_is_shown_only_the_parameters_it_may_use() {
+        let parameters = |profile: &str, tool: &str| -> Vec<String> {
+            listed_for(profile).iter().find(|entry| entry["name"] == tool).unwrap()["inputSchema"]["properties"].as_object().unwrap().keys().cloned().collect()
+        };
+        let ordinary = parameters("garden", "delete");
+        assert!(!ordinary.iter().any(|name| ["agent", "hard", "force"].contains(&name.as_str())), "{ordinary:?}");
+        assert_eq!(ordinary.len(), 11, "{ordinary:?}");
+        let developer = parameters("developer", "delete");
+        assert!(developer.contains(&"agent".to_string()) && developer.contains(&"hard".to_string()) && !developer.contains(&"force".to_string()), "{developer:?}");
+        assert!(parameters("hivemind", "read_diary").contains(&"agent".to_string()), "whose Diary to read is a choice");
+        assert!(!parameters("hivemind", "value").iter().any(|name| name == "atMs" || name == "valuationEventId"));
+        // No key is shown `force` on any tool.
+        for tool in listed_for("developer") {
+            assert!(tool["inputSchema"]["properties"].get("force").is_none(), "{}", tool["name"]);
+        }
+    }
+
+    #[test]
+    fn both_spellings_are_still_accepted_after_only_one_is_shown() {
+        for arguments in [
+            serde_json::json!({"graph_id": "g", "entity_type": "document", "entity_id": "d", "new_name": "n"}),
+            serde_json::json!({"graphId": "g", "entityType": "document", "entityId": "d", "newName": "n"}),
+        ] {
+            assert_eq!(crate::mcp_argument_schema::validate_argument_values("rename", &arguments), Ok(()), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn the_list_opens_with_the_geist_and_keeps_like_with_like() {
+        let names: Vec<String> = listed_for("garden").iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect();
+        let at = |name: &str| names.iter().position(|listed| listed == name).unwrap_or_else(|| panic!("{name} is listed"));
+        assert_eq!(names[0], "attune");
+        assert!(at("sing") < at("get_workspace") && at("get_workspace") < at("read_document"));
+        assert!(at("read_document") < at("write_document") && at("write_document") < at("create_wires"));
+        assert_eq!(at("get_wires"), at("create_wires") + 1, "tools about one thing stand together");
+        // Every tool the profile had is still there, once.
+        let unique: BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        // A tool with no place in the order is not lost: it comes after the placed ones.
+        let developer: Vec<String> = listed_for("developer").iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect();
+        assert_eq!(developer.len(), mcp_tools_list_result().tools.len());
+        assert!(developer.iter().position(|name| name == "sparql_query").unwrap() > developer.iter().position(|name| name == "duplicate_graph").unwrap());
     }
 
     #[test]

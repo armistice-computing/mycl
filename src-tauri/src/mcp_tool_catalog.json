@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "list_graphs",
-      "description": "List the graphs on this computer.",
+      "description": "The graphs on this computer.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -11,7 +11,7 @@
     },
     {
       "name": "get_user_location",
-      "description": "Return the active graph and document when available. In the offline owner process, falls back to this credential's 24-hour home graph (or the first local graph) with document_id=null.",
+      "description": "Which graph and document the person is looking at now, and the time.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -20,7 +20,7 @@
     },
     {
       "name": "set_home_graph",
-      "description": "Set this named connector credential's default graph for 24 hours. Subsequent tools use it when graph_id is omitted. Pass an empty graph_id to clear it.",
+      "description": "Choose the graph your calls go to when they name none.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -31,7 +31,8 @@
             "type": "string"
           },
           "graphId": {
-            "type": "string"
+            "type": "string",
+            "description": "The graph your calls go to when they name none, for 24 hours. An empty string clears it."
           }
         },
         "additionalProperties": false
@@ -39,7 +40,7 @@
     },
     {
       "name": "check_document",
-      "description": "Probe whether a document ID is usable before writing. Returns status=exists with title/read_only, status=tombstoned when the ID cannot be reused, or status=available when it is safe to create.",
+      "description": "Whether a document id exists, was deleted, or is free to use.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -64,7 +65,7 @@
     },
     {
       "name": "remember",
-      "description": "Save a lightweight numbered memory in the shared graph collection. Only content is required. Remembers the request actor when available; does not invent sources, classify a claim, or create private observer memory. Returns the stable number, content, rememberer and any derived-projection warnings. Use remember_batch or emporium_write for explicitly typed claims.",
+      "description": "Add a short numbered note to this graph's memory queue, shared with everyone who works here. The queue is working memory: recall shows the most recently active notes first, and each new note pushes the oldest out of that view (it is still found by its number or by a word). What should last belongs in a document, wired to its context.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -139,7 +140,7 @@
     },
     {
       "name": "recall",
-      "description": "Read shared graph memories. Defaults to 8 recent active memories. Number lookup and substring search also include historical archives; rememberer filters authorship without changing visibility. Reading does not refresh activity.",
+      "description": "Read the memory queue: by default the 8 most recently active notes, newest first, with your last Diary entries. A note that has left that view is found by its number or by a word it holds. Reading changes nothing.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -201,7 +202,7 @@
     },
     {
       "name": "diary",
-      "description": "Write one entry in your own Diary: dated, first-person, past-tense prose, at most four sentences, addressed to whoever continues your work. Written at the close of a session; \"Nothing to pass on.\" is a first-class honest entry. The author is the connection's agent identity; hand is an optional label for which session wrote it when an agent runs several at once; watch is an optional session reference. Optional anchors point the entry at documents or blocks. The last four entries ride recall, with the newest entry of every session label kept.",
+      "description": "Write one Diary entry at the close of a session: dated, first person, past tense, at most four sentences, for whoever continues the work.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -262,7 +263,7 @@
     },
     {
       "name": "read_diary",
-      "description": "Read an agent's Diary: the last limit entries (default 4, max 50), oldest to newest within the page. Defaults to your own diary; pass agent to read another agent's. Every agent connected to this graph can read every Diary in it.",
+      "description": "Read a Diary: your own, or another agent's by name.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -281,7 +282,8 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 50,
-            "default": 4
+            "default": 4,
+            "description": "Entries to read (default 4, at most 50)."
           },
           "allHands": {
             "type": "boolean",
@@ -293,7 +295,7 @@
     },
     {
       "name": "attune",
-      "description": "Attune in one call: the Song, then recall (recent shared memories plus your own Diary), then the most important blocks, in that order. The result stays under maxChars (at most 40000); if it would not, the lowest-priority items are left out whole (important blocks, then the oldest Diary entries, then memories, then older verses) and `truncated` says what went. Read-only.",
+      "description": "Come into this graph: its Song first, then your recent notes and Diary, then the blocks that matter most, in one call. Reading changes nothing.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -307,7 +309,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 20,
-            "description": "Shared memories to include. Default 2."
+            "description": "Shared memories to include. Default: as many as recall shows (8)."
           },
           "diaryLimit": {
             "type": "integer",
@@ -394,7 +396,7 @@
     },
     {
       "name": "music",
-      "description": "Read the local graph Song narrative with its rolling verses, counterpoints, and coda state.",
+      "description": "Read this graph's Song: its three current verses, with their counterpoints and coda. The Song is the graph's evolving poem of the work, written by those who work in it. It carries the felt sense of what is happening here, before any document does. Read it when you arrive, and before you sing.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -410,7 +412,7 @@
     },
     {
       "name": "sing",
-      "description": "Write to the Song, this graph's evolving poem of the work. Form: one line of verse per line of text (a newline ends a line), and one blank line between stanzas; blank lines before the first line or after the last mark nothing. At most 14 lines; blank lines do not count, and a line is a line of verse, not a paragraph. Send real newlines, not the characters \\n. Do not use / as a mark: older verses do and are still read, so a / after a space or closing punctuation splits a line and a / ending a line ends a stanza; avoid slashes in your own words. The result echoes lineCount, stanzaCount and lines (\"\" between stanzas): check it. Modes: 'verse' (default) writes a new verse; the Song keeps three and the oldest goes to the archive. Sing at phase transitions: a structural insight, a cross-domain connection, a session boundary, a change in the nature of the work. 'counterpoint' adds a voice to an existing verse (verse_index 0, -1 or -2; a verse holds at most 3 voices, itself and 2 counterpoints) and answers it line by line: its first line follows the verse's first line, its second the second, so write about one line per line of that verse; a stanza break in either voice comes after the whole pair, and one long line lands whole after the verse's first line. 'coda' writes a closing passage that lasts 8 verse ejections and replaces any existing coda. Always call music() first and answer what is there. Supply non-empty text in verse (not content); invalid inputs, including more than 14 lines, are rejected without changing the Song.",
+      "description": "Add a verse to the Song, or a voice to a verse already there. Sing at phase transitions: when an insight changes the structure of the work, when two domains meet, when the nature of the work shifts, or at the close of a session in which something happened. Read the current verses with music first and answer them. A verse is at most 14 lines: one line of verse per line of text (real newlines, not the characters \\n), a blank line between stanzas, no slashes as marks; the result says how it read you. A new verse retires the oldest of the three. mode 'counterpoint' answers verse_index 0, -1 or -2 line by line; 'coda' writes a closing passage.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -434,7 +436,8 @@
               "verse",
               "counterpoint",
               "coda"
-            ]
+            ],
+            "description": "'verse' (default) adds a verse and retires the oldest; 'counterpoint' answers verse_index line by line (a verse holds itself and at most 2 counterpoints); 'coda' replaces any coda and lasts 8 verses."
           },
           "verse_index": {
             "type": "integer",
@@ -452,7 +455,7 @@
     },
     {
       "name": "get_document_history",
-      "description": "Return local append-only document snapshots as a git-log-style history list.",
+      "description": "The saved versions of a document, newest first.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -482,7 +485,7 @@
     },
     {
       "name": "read_document_at_snapshot",
-      "description": "Read local document content at a stored snapshot as markdown text.",
+      "description": "Read a document as it was at one saved version, from doc_history.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -514,7 +517,7 @@
     },
     {
       "name": "create_graph",
-      "description": "Create a local knowledge graph. Offline/sync-later callers may supply a client-minted graphIncarnation plus stable operationId; retrying that exact lifecycle identity is idempotent.",
+      "description": "Make a new graph.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -563,7 +566,7 @@
     },
     {
       "name": "duplicate_graph",
-      "description": "Duplicate a local graph, preserving document IDs, folder structure, wires, artifacts, original bytes, and local RDF data.",
+      "description": "Copy a whole graph, with the same document ids: its documents, folders, wires and files.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -626,7 +629,7 @@
     },
     {
       "name": "get_job_status",
-      "description": "Read local job status, progress, and result links for async local work.",
+      "description": "How a long job is going: status (queued, running, succeeded, failed, cancelled), progress and error. When it has succeeded, its result is in result; a result over 256 KB is not carried, and resultBytes and resultNote say so (get_job_result returns it whole). Call again until it has succeeded, failed or been cancelled.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -645,7 +648,7 @@
     },
     {
       "name": "get_job_result",
-      "description": "Read the JSON result payload for a completed local job.",
+      "description": "The result of a finished job, whole. job_read gives a result up to 256 KB with the job's status.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -664,7 +667,7 @@
     },
     {
       "name": "reindex_graph",
-      "description": "Submit a local semantic index refresh job for a graph when the embedding model is already prepared.",
+      "description": "Rebuild the graph's search index.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -726,7 +729,7 @@
     },
     {
       "name": "get_workspace",
-      "description": "Return a compact page of the graph's folders and documents. Depth defaults to 1; depth=0 traverses all levels. Unlimited depth still respects cursor, item and serialized-byte limits: follow page.nextCursor until page.complete. Document entries include effective readOnly, derived and readOnlyOwner (geist for immutable server-owned views, null otherwise). Wires and document bodies are represented only by counts or summaries. Pages list folders before documents. counts documents/folders/artifacts/wires are graph-wide; counts.eligible is the total matching the folder, depth and type filters, not just this page.",
+      "description": "The graph's folders and documents, one level at a time; pass a folder to go in. For a passage, use search.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -753,7 +756,8 @@
             "type": [
               "string",
               "integer"
-            ]
+            ],
+            "description": "The page.nextCursor of the page before; follow it until page.complete."
           },
           "limit": {
             "type": "integer",
@@ -789,7 +793,7 @@
     },
     {
       "name": "read_document",
-      "description": "Read a bounded character page from a local document projection. All formats, including ids_only, include effective readOnly, derived, and readOnlyOwner. readOnlyOwner=geist identifies an immutable server-owned view, not an imported document that can be made editable. Use offset/nextOffset for continuation or read_blocks for structural pagination. When the document has comments, the first page (offset 0) includes `comments`, oldest first: each with id, text, author, createdAt, resolved, and quotedText + blockId for the marked words (anchored:false when no mark is in the content). A comment stored in an unreadable form is listed as {id, unreadable:true}; a comments failure is reported as commentsError beside the content. The first page also lists the document's wires, all of them: `wireCount` {outgoing, incoming, total} and `wires`, each {id, direction (outgoing|incoming), predicate, blockId (this document's block, when the wire is block-level), otherDocumentId, otherTitle, otherBlockId and otherSnippet (the other block's current words, first 240 characters, when the other end is a block in this graph; otherBlockMissing:true when that block no longer exists), otherGraphId (cross-graph only), bidirectional (when true)}, document-level wires first and then in block order. includeWires:false leaves the list out.",
+      "description": "Read a document, a page at a time, with its comments and wires on the first page.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -814,12 +818,14 @@
           },
           "offset": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Where the next page starts: the nextOffset of the page before."
           },
           "maxChars": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 262144
+            "maximum": 262144,
+            "description": "Characters in a page (default 65536)."
           },
           "cursor": {
             "type": [
@@ -864,7 +870,7 @@
     },
     {
       "name": "write_document",
-      "description": "Write a whole document: create it when documentId is new, or replace its contents when it exists (the title is kept unless you pass one). To create only and never replace, pass expectedRevision 0: the write is refused if the document already exists. Pass parentId to put it in a folder. Accepts plain text, markdown, HTML, or TipTap XML as content, or a canonical TipTap JSON document without a lossy string roundtrip. Inline valuations: Markdown/plain end-of-line {!N}, {!,+N}, {!N,-M}; XML data-val-importance/data-val-valence. Code examples remain literal. Requires salience.write when directives are present; inspect valuations for partial failures.",
+      "description": "Write a whole document: create it, or replace all of its text. To add to a document, use block_insert.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -881,7 +887,8 @@
             "type": "string"
           },
           "content": {
-            "type": "string"
+            "type": "string",
+            "description": "Plain text, markdown, HTML or TipTap XML. Inline values: end a line with {!N}, {!,+N} or {!N,-M}, or give an XML block data-val-importance and data-val-valence."
           },
           "title": {
             "type": "string"
@@ -930,7 +937,8 @@
               "integer",
               "null"
             ],
-            "minimum": 0
+            "minimum": 0,
+            "description": "0 creates only: the write is refused if the document exists. Another number: refused if the document changed since that revision. Left out: the write replaces what is there."
           },
           "expected_revision": {
             "type": [
@@ -1002,7 +1010,7 @@
     },
     {
       "name": "read_blocks",
-      "description": "Read paginated local document blocks from persisted block projections.",
+      "description": "Read a document block by block, each with its id. A page at a time is the way through a long document; blockId with limit 1 reads one block; blockType, headingLevel, checked and textContains return only the blocks that match; queries asks several of those at once. format xml gives the editor's own XML for each block, marks included, in the form block_insert takes with format xml (to copy a block within its own document, remove its data-block-id first: block_insert does not insert again a block the document already has).",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1017,26 +1025,100 @@
             "type": "string"
           },
           "offset": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Where the page starts: a block's place, or with a filter a match's place. Negative counts back from the end. Follow nextOffset."
           },
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 200
+            "maximum": 200,
+            "description": "Blocks per page, default 50."
           },
           "blockId": {
-            "type": "string"
+            "type": "string",
+            "description": "Start at this block (with limit 1, read only this block). With a filter, the search starts here."
           },
           "includeIds": {
             "type": "boolean"
           },
+          "blockType": {
+            "type": "string",
+            "enum": [
+              "paragraph",
+              "heading",
+              "bullet",
+              "numbered",
+              "todo",
+              "quote",
+              "code",
+              "divider",
+              "image",
+              "math",
+              "query"
+            ]
+          },
+          "headingLevel": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6
+          },
+          "checked": {
+            "type": "boolean",
+            "description": "Todo items that are done (true) or not (false)."
+          },
+          "textContains": {
+            "type": "string",
+            "description": "Words the block contains, ignoring case."
+          },
+          "queries": {
+            "type": "array",
+            "description": "Several filters at once, each an object of blockType, headingLevel, checked and textContains; one result per filter, each paged by offset and limit.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "blockType": {
+                  "type": "string",
+                  "enum": [
+                    "paragraph",
+                    "heading",
+                    "bullet",
+                    "numbered",
+                    "todo",
+                    "quote",
+                    "code",
+                    "divider",
+                    "image",
+                    "math",
+                    "query"
+                  ]
+                },
+                "headingLevel": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 6
+                },
+                "checked": {
+                  "type": "boolean"
+                },
+                "textContains": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "detail": {
+            "type": "boolean",
+            "description": "Also give each block's level, checked, language, parent, marks, length and the ids of the blocks before and after it. Default false."
+          },
           "format": {
             "type": "string",
             "enum": [
-              "markdown",
               "text",
+              "markdown",
               "xml"
-            ]
+            ],
+            "description": "text (default): the words. markdown and xml: the editor's own, with marks, from the saved document, which can trail a window someone is typing in by a moment. Markdown is each block alone, so a list item loses its indent and number. A block the saved document has no XML for comes back as its words in a tag, and the result says approximate: true."
           },
           "graph_id": {
             "type": "string",
@@ -1060,7 +1142,7 @@
     },
     {
       "name": "document_digest",
-      "description": "Return a compact local document digest from persisted projections and the graph's wire snapshots.",
+      "description": "A look at a document before reading it: size, freshness, how it opens and ends, headings with the words under each, wires, valued blocks, comments, and the notes anchored to it.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1077,7 +1159,8 @@
           "topValued": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 20
+            "maximum": 20,
+            "description": "How many valued blocks to show, most valued first (default 3). Only blocks that carry a value are shown."
           },
           "graph_id": {
             "type": "string",
@@ -1095,8 +1178,8 @@
           },
           "includeMemories": {
             "type": "boolean",
-            "description": "Include up to five anchored-memory previews and a continuation hint; no attention changes.",
-            "default": false
+            "description": "Show up to five memories anchored to the document (default true; left out for a key that may not recall). Reading changes no memory's attention.",
+            "default": true
           }
         },
         "additionalProperties": false
@@ -1104,7 +1187,7 @@
     },
     {
       "name": "value",
-      "description": "Assign durable importance, valence, and tags to blocks. Importance 0 reduces accumulated importance by 80% (starting from the unvalued baseline when needed) without refreshing attention, even with valence. Positive importance accumulates. Returns combined composite salience including human ratings and wires.",
+      "description": "Mark how much a block matters (importance 0 to 5) and its charge (valence -5 to +5). Importance 0 lets it go.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1140,7 +1223,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Optional words to file the block under."
           },
           "operationId": {
             "type": "string",
@@ -1187,7 +1271,7 @@
     },
     {
       "name": "get_block_values",
-      "description": "Retrieve combined composite salience graph-wide, document-scoped, or block-scoped, including baseline scores for existing unvalued blocks. Raw/cumulative ratings remain distinct from computed salience. Attention age uses last qualifying valuation, otherwise document creation then graph creation; edits and zero-importance ratings do not renew it.",
+      "description": "Every score behind a block's value, for diagnosis.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1233,7 +1317,7 @@
     },
     {
       "name": "get_values",
-      "description": "TRANSPORT (Settings): read the graph's valuation config. Not in agent profiles; the importance settings panel reads through this. Return the local valuation scoring configuration for a graph.",
+      "description": "Read the graph's scoring settings (the settings panel reads through this). revaluate with no changes gives the same.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1249,7 +1333,7 @@
     },
     {
       "name": "revaluate",
-      "description": "TRANSPORT (Settings): update the graph's valuation config. Not in agent profiles; the importance settings panel saves through this. Update the local valuation scoring configuration, archiving the previous config in the local value store.",
+      "description": "How this graph scores what matters. With no changes it only reads the settings. The weights and the half-life decide how every block ranks, for the person too (important_blocks, search), so ask the person before you change them. The two prompts are the questions the importance page shows. Sending a setting as it already is changes nothing. previous gives the settings before the last change; send them back to undo it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1273,7 +1357,7 @@
           },
           "weights": {
             "type": "string",
-            "description": "Weights to change, as \"key: value\" lines or a JSON object, e.g. \"importance_weight: 0.4\\nhalf_life_days: 14\". Unknown keys or non-numeric values reject the whole call; call get_values for the key names."
+            "description": "Weights to change, as \"key: value\" lines or a JSON object, e.g. \"importance_weight: 0.4\\nhalf_life_days: 14\". Every weight is 0 or more, and half_life_days more than 0. Unknown keys, non-numeric or out-of-range values reject the whole call; call revaluate with no changes for the key names."
           }
         },
         "additionalProperties": false
@@ -1281,7 +1365,7 @@
     },
     {
       "name": "get_important_blocks",
-      "description": "Return highest-scored local blocks with content and document titles. importance and valence are the person's own rating and the agents' ratings combined, the same values the person sees; userImportance and userValence give the person's own rating when there is one. documentId may name a document or a folder; folders include all descendant documents, ranked together before applying limit.",
+      "description": "The blocks that matter most, in the graph or in one document or folder, with the person's rating and the agents' together.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1315,7 +1399,7 @@
     },
     {
       "name": "get_block",
-      "description": "Read one local document block by ID from persisted block projections.",
+      "description": "Read one block by its id, with the ids of the blocks before and after it. block_read does this too (blockId, limit 1 and detail true).",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1359,7 +1443,7 @@
     },
     {
       "name": "query_blocks",
-      "description": "Query local document blocks by projected type, heading level, checked state, or text content.",
+      "description": "Find blocks in one document by type, heading level, checked state or text. block_read does this too, with pages over the matches.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1410,7 +1494,7 @@
     },
     {
       "name": "insert_blocks",
-      "description": "Insert one or more blocks into a local document through the desktop Yjs document CRDT. Accepts plain text, markdown, HTML, or TipTap XML content; or a structured blocks array. Optionally inserts after/before a reference blockId, or at a given index. Inline valuations: Markdown/plain end-of-line {!N}, {!,+N}, {!N,-M}; XML data-val-importance/data-val-valence. Code examples remain literal. Requires salience.write when directives are present; inspect valuations for partial failures. With artifactId or artifactPath (a file under the graph's roots) the blocks come from that artifact instead of content: region (L10-L20, p12, b100-200, m:path, j:/pointer, or an object) selects the part, absent means the whole text (at most 1 MiB, 2,000 blocks); as = paragraphs | code | quote (default code for code files, paragraphs otherwise). Every block gets a cites wire to its own lines and the document one authoredBy wire to the artifact; the artifact's mode does not change. Needs artifacts.read and wires.write beside documents.write.crdt, and artifacts.write for the path form.",
+      "description": "Add blocks to a document, after or before a block, or at the end. Read the document first to get the block ids.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1425,7 +1509,8 @@
             "type": "string"
           },
           "content": {
-            "type": "string"
+            "type": "string",
+            "description": "Plain text, markdown, HTML or TipTap XML. Inline values: end a line with {!N}, {!,+N} or {!N,-M}, or give an XML block data-val-importance and data-val-valence."
           },
           "format": {
             "type": "string",
@@ -1543,7 +1628,7 @@
     },
     {
       "name": "update_blocks",
-      "description": "Update attributes on existing blocks (not content replacement). data-val-importance/data-val-valence attributes apply inline valuations; requires salience.write. Inspect valuations for partial failures.",
+      "description": "Change a block's attributes, such as a heading's level or a todo's checked state. Not its text.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1590,7 +1675,8 @@
             "type": "string"
           },
           "attrs": {
-            "type": "object"
+            "type": "object",
+            "description": "The attributes to set. data-val-importance and data-val-valence here set the block's value."
           },
           "graph_id": {
             "type": "string",
@@ -1666,7 +1752,7 @@
     },
     {
       "name": "edit_block_text",
-      "description": "Apply character-level insert/delete operations to a block's text through the desktop Yjs document CRDT. Operations are sorted by offset descending and applied in one transaction.",
+      "description": "Change characters inside one block's text, by position.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1813,7 +1899,7 @@
     },
     {
       "name": "find_replace",
-      "description": "Find text across a graph's documents and, when asked, replace it. Without apply it changes nothing: it lists every match by document and block, with the text around it and, when a replacement is given, what each match would become. With apply: true it first captures a restore point, then replaces, one revision per document; pass documents (ids, with the revisions the preview gave) or matches (documentId, blockId, offset, text from the preview) to change only some. A document that changed since the preview is skipped and reported, and read-only documents are never edited. find is literal unless regex is true; a regular expression uses Rust regex syntax (no look-around, no backreferences) and its replacement may name groups as $1 or ${name}. Matching ignores case unless caseSensitive is true. Scope with folderId (the folder and everything under it) or documentIds. Document titles are included only with includeTitles, and comments (what a comment says and the words it quotes) only with comments: true; a preview lists them in their own section, and a changed comment keeps its author and gains editedAt and editedBy. Memories, active and archived, are reached only with extras: true and only by a replace of the whole graph (not one scoped to a folder or to listed documents); a preview lists them in a geist section, and a changed memory keeps who remembered it and gains editedAt and editedBy. The same switch reaches the Diary and the Song, with its past verses; a replace that would change the lines of a verse, or break a Diary entry's limits, leaves it and says so. The Dream Journal is listed read-only and never changed. In the companion document of a PDF's annotations a note is replaced as a comment and a passage quoted from the file is left. proof: true changes nothing and answers a different question: every place on disk where this graph still holds the text, past states (version history, restore points) and the app's own records (the operation journal, the RDF store's files) included, as places with counts; it reads what is saved, and names what it does not read.",
+      "description": "Find text across the graph and replace it. Without apply it changes nothing and shows every match and what it would become; then apply, to all or to the matches you choose. A restore point is made first.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1924,7 +2010,7 @@
     },
     {
       "name": "refresh_wires",
-      "description": "Bring the stored previews of a graph's wires up to date. A wire keeps a copy of each end's title and first 240 characters from when it was made, and a later edit of the block does not change the copy. This rewrites the copies from the documents as they are now: for every wire, or with documentIds only for wires with an end in one of those documents. Only copies that differ are written. find_replace does this by itself for the documents it changes.",
+      "description": "Bring the stored previews of wire ends up to date after edits.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -1950,7 +2036,7 @@
     },
     {
       "name": "edit_comment",
-      "description": "Create, resolve, or delete a comment in a local document Y.Doc comments map, optionally anchoring it to matching block text with a commentMark.",
+      "description": "Comment on a passage, or resolve or delete a comment. The document's text does not change.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2092,7 +2178,7 @@
     },
     {
       "name": "search_documents",
-      "description": "Search local document titles and IDs in a graph.",
+      "description": "Find documents by title or id. search does this too, beside blocks; mode exact is only here.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2134,7 +2220,7 @@
     },
     {
       "name": "search_blocks",
-      "description": "Search local document block content. Default hybrid mode blends reciprocal-rank lexical/semantic relevance with a bounded salience boost before limiting results. Explicit lexical and semantic modes keep pure relevance ordering. Results include compositeScore (null when unavailable); hybrid also includes relevanceScore and salienceBoost. Salience failures fall back to relevance with an explicit error.",
+      "description": "Find passages by meaning and by words; in hybrid mode, what was valued ranks higher. search does this and finds titles too.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2182,6 +2268,70 @@
       }
     },
     {
+      "name": "search",
+      "description": "Find documents by title and blocks by meaning and by words, in one call. documents lists documents whose title or id matches; blocks lists passages, each with its documentId and blockId (the ids block edits and wire_link need); in hybrid mode, what was valued ranks higher. moreDocuments counts the titles not shown. moreBlocks counts the blocks containing your words that are not shown: at least that many more match, and more may match by meaning (semantic mode gives no count). For more, ask again with a higher documentLimit or blockLimit, narrower words, or docFilter for one document.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "graphId"
+        ],
+        "properties": {
+          "graphId": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "queries": {
+            "type": "array",
+            "description": "Several searches at once; each hit says which one found it (match).",
+            "items": {
+              "type": "string"
+            }
+          },
+          "in": {
+            "type": "string",
+            "enum": [
+              "both",
+              "titles",
+              "blocks"
+            ],
+            "description": "both (default), titles or blocks. With docFilter, blocks."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "hybrid",
+              "lexical",
+              "semantic"
+            ],
+            "description": "How blocks are found: hybrid (default) by meaning and by words, lexical by words only, semantic by meaning only. Titles always match by words."
+          },
+          "documentLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Titles to show: 5, or 10 when in is titles."
+          },
+          "blockLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Blocks to show: 10, or 15 when in is blocks. In hybrid and lexical mode at most 3 come from one document unless docFilter names it."
+          },
+          "docFilter": {
+            "type": "string",
+            "description": "Search the blocks of this one document only."
+          },
+          "graph_id": {
+            "type": "string",
+            "description": "Compatibility spelling of graphId. Prefer graphId."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "list_wire_predicates",
       "description": "List the predicates a new wire may take: fourteen, in four groups (Ground, Critique, Genesis, Structure) and the generic relatedTo, each with a one-line meaning. The list is the same in every graph. create_wires refuses any other name.",
       "inputSchema": {
@@ -2203,7 +2353,7 @@
     },
     {
       "name": "get_wires",
-      "description": "Return active local wires connected to a document, or, with artifactId or artifactPath in place of documentId, every wire that points at that artifact (the question from the repository side): each with its source document, block and the block's current words (sourceText), targetRegion and fileHash; with line, only line regions holding that line plus region-less wires flagged wholeFile. artifactPath finds an existing referenced record only and makes nothing. An artifact wire's region text is not inlined (regionProtected): read it with read_artifact and the wire id.",
+      "description": "The wires of a document, or of a file, with the words at each end. A file region's own text is read with file_read and the wire id.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2262,7 +2412,7 @@
     },
     {
       "name": "create_wires",
-      "description": "Create one or more local semantic wires in the graph, through its CRDT surface. The predicate is one of: grounds, requires, enables, exemplifies, supports, contradicts, qualifies, flowsInto, produces, intensifiesWith, contains, precedes, consequenceOf, relatedTo (list_wire_predicates gives their meanings); any other name refuses the whole call, and a wire with no predicate is relatedTo. Choose the most specific one that fits. A wire to an artifact may name a region of it: region as the short form L10-L20 (lines, 1-based inclusive), p12 (pdf page), b100-200 (bytes, end exclusive), m:path/in/zip (member) or j:/pointer (json), or targetRegion as an object; the server reads the region, hashes it and sets fileHash (a client value is ignored); an out-of-range or wrong-kind region refuses the wire. artifactPath (absolute, or relative to one of the graph's roots) in place of a target id finds the referenced record for that file or makes one. The region's text is read through read_artifact with the wire id, never through documents.read.",
+      "description": "Link one document or block to another with a typed wire that says how the first bears on the second; several at once with wires. {wire_kinds_by_question} Any other predicate refuses the call; a wire with no predicate is relatedTo.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2350,7 +2500,7 @@
           },
           "predicate": {
             "type": "string",
-            "description": "One of: grounds, requires, enables, exemplifies, supports, contradicts, qualifies, flowsInto, produces, intensifiesWith, contains, precedes, consequenceOf, relatedTo. Absent means relatedTo."
+            "description": "One of: {wire_kind_names}. Absent means relatedTo."
           },
           "bidirectional": {
             "type": "boolean"
@@ -2441,7 +2591,7 @@
     },
     {
       "name": "traverse_wires",
-      "description": "Traverse the graph's wires from a document using bounded BFS.",
+      "description": "Walk the wires outward from a document, a few steps, to see its neighbourhood.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2562,7 +2712,7 @@
     },
     {
       "name": "create_folder",
-      "description": "Create a local sidebar folder in the graph, through its CRDT surface.",
+      "description": "Make a folder.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2605,7 +2755,7 @@
     },
     {
       "name": "move_documents",
-      "description": "Move documents to a folder, or archive them into targetGraphId. Cross-graph moves preserve document IDs, content, comments and saved history, and deliberately discard wires and valuations. Both graphs must exist. Up to 100 documents per cross-graph call; existing or tombstoned destination IDs, local asset dependencies and unsupported sidecars are refused before source deletion. Interrupted transfers retain a recovery receipt.",
+      "description": "Move documents into a folder, or archive them into another graph. Moving to another graph leaves their wires and values behind.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2646,7 +2796,7 @@
     },
     {
       "name": "move_folder",
-      "description": "Move a local sidebar folder under another folder, or to root, in the graph, through its CRDT surface.",
+      "description": "Move a folder under another, or to the top.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2712,7 +2862,7 @@
     },
     {
       "name": "rename",
-      "description": "Rename a local graph, document, or folder without changing its ID. A graph rename may also carry a description (null clears it).",
+      "description": "Give a document, a folder or a graph a new title. Its id stays.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2772,7 +2922,7 @@
     },
     {
       "name": "delete",
-      "description": "Delete local graph, document, folder, block, or wire targets through the provider/CRDT path for each target type.",
+      "description": "Delete documents, folders, blocks, wires or a graph. Ask the person before deleting what is not yours.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2889,7 +3039,7 @@
     },
     {
       "name": "make_document_editable",
-      "description": "Set editability for an ordinary document. editable defaults to true and clears readOnly; editable false sets readOnly to lock the document against accidental edits. Immutable derived Geist views cannot be changed; those requests fail without changing their flags or contents. Check derived/readOnlyOwner on read_document or get_workspace results before offering this action.",
+      "description": "Lock or unlock an imported document against edits. The person's choice; ask first. The graph's own views (the Song, the Diary) cannot be unlocked.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2922,7 +3072,7 @@
     },
     {
       "name": "upload_artifact",
-      "description": "Copy a local file into the graph. mode 'attach' keeps the bytes, hashes and lightly indexes them, makes no blocks, and returns the artifact record at once (artifactId, sha256, index). mode 'digest' submits the async ingestion job that makes blocks; poll get_job_status and read the blocks with get_job_result. With no mode, markdown and plain text digest and everything else attaches. An attached artifact can be digested later with ingest_artifact.",
+      "description": "Copy a file from this computer into the graph. mode 'attach' keeps it as a stored file at once; mode 'digest' starts a job that makes a document from it (follow it with job_read until it has finished). With no mode, markdown and plain text become documents and everything else is stored.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -2949,7 +3099,8 @@
             "enum": [
               "attach",
               "digest"
-            ]
+            ],
+            "description": "'attach' or 'digest' (see the tool)."
           },
           "parent_id": {
             "type": [
@@ -2969,7 +3120,7 @@
     },
     {
       "name": "reference_artifact",
-      "description": "Reference a file on this computer without copying it: the file must sit under one of the graph owner's allowed roots (Settings → Files). The record keeps the path, the hash of the bytes as seen now, a light index, and the repository and commit when the file is in a git checkout under the root. Nothing is copied; read_artifact re-opens the file each time and says ok, stale, missing or denied.",
+      "description": "Point the graph at a file on this computer without copying it. The file must be under one of the folders the person allowed in Settings.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -3006,7 +3157,7 @@
     },
     {
       "name": "ingest_artifact",
-      "description": "Submit an async local job to import a stored artifact original-byte record as a document, or update an already auto-ingested upload document.",
+      "description": "Make a document from a file already stored in the graph, or bring the document an earlier upload made up to date.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -3086,7 +3237,7 @@
     },
     {
       "name": "sparql_query",
-      "description": "Run a read SPARQL query against a local graph.",
+      "description": "Ask the graph's RDF store a SPARQL question. Most questions have a tool.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -3310,7 +3461,7 @@
     },
     {
       "name": "sparql_update",
-      "description": "Run a SPARQL UPDATE against a local graph.",
+      "description": "Change the graph's RDF store with SPARQL UPDATE.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -3595,7 +3746,7 @@
     },
     {
       "name": "read_artifact",
-      "description": "Perceive a stored artifact and its record (mode, sha256, light index): image kinds return base64 bytes (the agent's vision model can then see it); text returns one page of decoded text (offset and max_chars, default 65536, with nextOffset and totalChars); others return metadata. With wire_id: read the region that wire names on its artifact, now, beside what was stored when it was wired: stale { file, region } with both hashes, regionText (paged), and when the lines moved a re-anchor by the stored text (reanchored { start, end }, or ambiguous with candidates, or anchorLost). With region (short form or object) and artifact_id: read that region now, nothing stored. Every answer carries localPath, where the bytes are on this computer (a reference's own file, or the original under the graph's store), so an agent whose harness can read files may open it directly.",
+      "description": "Read a file in the graph: an image to see, a page of text, or, with a wire id, the part that wire points at, now and as it was when wired. The answer gives localPath, where the file is on this computer.",
       "inputSchema": {
         "type": "object",
         "required": [],
@@ -3614,11 +3765,13 @@
           },
           "offset": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Where the next page of text starts: the nextOffset of the page before."
           },
           "max_chars": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "Characters of text in a page (default 65536)."
           },
           "maxChars": {
             "type": "integer",
@@ -3645,7 +3798,7 @@
     },
     {
       "name": "list_artifact_kinds",
-      "description": "List artifact kinds and their capabilities (perceive/render/derive) from the graph-native kind ontology.",
+      "description": "The kinds of file the graph knows.",
       "inputSchema": {
         "type": "object",
         "required": [],
@@ -3742,7 +3895,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Staleness guard (chronicle): the document revision you last read. The write is refused with a revision conflict if the document has changed since; re-read, or pass force=true."
+            "description": "Staleness guard (chronicle): the document revision you last read. The write is refused with a revision conflict if the document has changed since; re-read and send its revision, or leave this out to write over what is there."
           },
           "expected_revision": {
             "type": [

@@ -522,7 +522,17 @@ pub fn write(output: &Output, destination: &Path) -> Result<(), String> {
         // The move into place never replaces: if a folder of that name was
         // made while this ran, even an empty one, it stays as it is and this
         // run fails. (`std::fs::rename` would replace an empty folder.)
-        rustix::fs::renameat_with(rustix::fs::CWD, &staging, rustix::fs::CWD, destination, rustix::fs::RenameFlags::NOREPLACE).map_err(|error| {
+        #[cfg(unix)]
+        let moved = rustix::fs::renameat_with(rustix::fs::CWD, &staging, rustix::fs::CWD, destination, rustix::fs::RenameFlags::NOREPLACE)
+            .map_err(|error| error.to_string());
+        // Off Unix there is no rename that refuses to replace: on current
+        // Windows `std::fs::rename` replaces an empty directory too. So the
+        // move is refused there until one exists (collection imports are
+        // refused on Windows anyway: vault_import's pending payload is
+        // Unix-only).
+        #[cfg(not(unix))]
+        let moved: Result<(), String> = Err("writing an import folder is not yet supported on this platform".to_string());
+        moved.map_err(|error| {
             format!("{}: {error}. If something of that name was made while this ran, it was left as it is", destination.display())
         })
     })();

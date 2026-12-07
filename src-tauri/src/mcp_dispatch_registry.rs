@@ -54,7 +54,7 @@ use crate::{
         mcp_local_reindex_graph,
     },
     mcp_job_service::{mcp_local_get_job_result, mcp_local_get_job_status},
-    mcp_search_service::{mcp_local_search_blocks, mcp_local_search_documents},
+    mcp_search_service::{mcp_local_search, mcp_local_search_blocks, mcp_local_search_documents},
     mcp_session_service::{mcp_local_get_user_location, mcp_local_set_home_graph},
     mcp_wire_read_service::{mcp_local_get_wires, mcp_local_list_wire_predicates},
     mcp_workspace_crdt_service::{
@@ -91,6 +91,9 @@ pub(crate) struct McpCallCtx<'a> {
     pub(crate) jobs: &'a Arc<LocalJobRegistry>,
     pub(crate) credential_actor: Option<crate::document_chronicle::ChronicleActor>,
     pub(crate) token_id: Option<String>,
+    /// The owner or a developer key: may see what is kept for developers
+    /// (`mcp_parameter_gate::may_use_gated`).
+    pub(crate) developer: bool,
 }
 
 pub(crate) type McpHandlerFut<'a> = Pin<Box<dyn Future<Output = AppResult<Value>> + Send + 'a>>;
@@ -318,8 +321,9 @@ fn tramp_read_blocks<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandler
 
 fn tramp_document_digest<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
     let app = ctx.app.clone();
+    let developer = ctx.developer;
     Box::pin(async move {
-        mcp_local_document_digest(app, args)
+        mcp_local_document_digest(app, args, developer)
             .await
             .map_err(AppError::internal)
     })
@@ -373,6 +377,16 @@ fn tramp_search_blocks<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandl
     let args = args.clone();
     Box::pin(async move {
         crate::search_executor::run(move || mcp_local_search_blocks(app, &args))
+            .await
+            .map_err(AppError::internal)
+    })
+}
+
+fn tramp_search<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
+    let app = ctx.app.clone();
+    let args = args.clone();
+    Box::pin(async move {
+        crate::search_executor::run(move || mcp_local_search(app, &args))
             .await
             .map_err(AppError::internal)
     })
@@ -859,6 +873,10 @@ const REGISTRY: &[McpToolEntry] = &[
         handler: tramp_search_blocks,
     },
     McpToolEntry {
+        name: "search",
+        handler: tramp_search,
+    },
+    McpToolEntry {
         name: "list_wire_predicates",
         handler: tramp_list_wire_predicates,
     },
@@ -1218,6 +1236,7 @@ mod headless_dispatch_tests {
             jobs: &jobs,
             credential_actor: None,
             token_id: None,
+            developer: false,
         };
 
         // Seed one object through the REAL object surface directly; only the

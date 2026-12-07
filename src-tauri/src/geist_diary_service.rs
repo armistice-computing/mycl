@@ -65,10 +65,10 @@ pub(super) fn mcp_local_diary(
     arguments: &serde_json::Value,
     actor: Option<ChronicleActor>,
 ) -> Result<serde_json::Value, String> {
-    let object = arguments.as_object().ok_or("diary arguments must be an object")?;
+    let object = arguments.as_object().ok_or("diary_write arguments must be an object")?;
     for key in object.keys() {
         if !matches!(key.as_str(), "entry" | "hand" | "watch" | "anchors" | "graph_id" | "graphId" | "agent") {
-            return Err(format!("diary does not accept '{key}'; the entry goes in 'entry'"));
+            return Err(format!("diary_write does not accept '{key}'; the entry goes in 'entry'"));
         }
     }
     let agent = agent_of(&actor)

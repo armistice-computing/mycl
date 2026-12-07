@@ -15,19 +15,15 @@
       "required": [],
       "properties": [
         "graphId",
-        "graph_id",
         "importancePrompt",
-        "importance_prompt",
         "valencePrompt",
-        "valence_prompt",
         "weights"
       ]
     },
     "get_values": {
       "required": [],
       "properties": [
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "list_graphs": {
@@ -40,22 +36,19 @@
     },
     "set_home_graph": {
       "required": [
-        "graph_id"
+        "graphId"
       ],
       "properties": [
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "check_document": {
       "required": [
-        "document_id"
+        "documentId"
       ],
       "properties": [
         "documentId",
-        "document_id",
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "remember": {
@@ -64,18 +57,21 @@
       ],
       "properties": [
         "agent",
+        "anchors",
         "content",
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "recall": {
       "required": [],
       "properties": [
+        "diaryLimit",
+        "diaryWindowTokens",
+        "documentId",
         "graphId",
-        "graph_id",
         "limit",
         "number",
+        "offset",
         "query",
         "rememberer"
       ]
@@ -84,26 +80,24 @@
       "required": [],
       "properties": [
         "graphId",
-        "graph_id",
         "keep"
       ]
     },
     "music": {
       "required": [],
       "properties": [
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "sing": {
-      "required": [],
+      "required": [
+        "verse"
+      ],
       "properties": [
         "graphId",
-        "graph_id",
         "mode",
         "verse",
-        "verseIndex",
-        "verse_index"
+        "verseIndex"
       ]
     },
     "get_document_history": {
@@ -112,9 +106,7 @@
       ],
       "properties": [
         "documentId",
-        "document_id",
         "graphId",
-        "graph_id",
         "limit"
       ]
     },
@@ -125,74 +117,67 @@
       ],
       "properties": [
         "documentId",
-        "document_id",
         "graphId",
-        "graph_id",
-        "snapshotId",
-        "snapshot_id"
+        "snapshotId"
       ]
     },
     "create_graph": {
       "required": [
-        "graph_id",
+        "graphId",
         "title"
       ],
       "properties": [
         "description",
-        "graph_id",
+        "graphId",
+        "graphIncarnation",
+        "operationId",
         "title"
       ]
     },
     "duplicate_graph": {
       "required": [
-        "new_graph_id",
-        "source_graph_id"
+        "newGraphId",
+        "sourceGraphId"
       ],
       "properties": [
         "newGraphId",
         "newTitle",
-        "new_graph_id",
-        "new_title",
-        "sourceGraphId",
-        "source_graph_id"
+        "sourceGraphId"
       ]
     },
     "manage_graph": {
       "required": [
         "action",
-        "graph_id"
+        "graphId"
       ],
       "properties": [
         "action",
         "graphId",
-        "graph_id",
         "hard"
       ]
     },
     "get_job_status": {
       "required": [
-        "job_id"
+        "jobId"
       ],
       "properties": [
-        "jobId",
-        "job_id"
+        "jobId"
       ]
     },
     "get_job_result": {
       "required": [
-        "job_id"
+        "jobId"
       ],
       "properties": [
-        "jobId",
-        "job_id"
+        "jobId"
       ]
     },
     "reindex_graph": {
       "required": [
-        "graph_id"
+        "graphId"
       ],
       "properties": [
-        "graph_id"
+        "graphId"
       ]
     },
     "list_documents": {
@@ -200,7 +185,10 @@
         "graphId"
       ],
       "properties": [
-        "graphId"
+        "cursor",
+        "graphId",
+        "limit",
+        "maxBytes"
       ]
     },
     "get_workspace": {
@@ -208,9 +196,13 @@
         "graphId"
       ],
       "properties": [
+        "cursor",
         "depth",
+        "folderId",
         "foldersOnly",
-        "graphId"
+        "graphId",
+        "limit",
+        "maxBytes"
       ]
     },
     "read_document": {
@@ -219,25 +211,34 @@
         "graphId"
       ],
       "properties": [
+        "cursor",
         "documentId",
         "format",
-        "graphId"
+        "graphId",
+        "includeMemories",
+        "includeWires",
+        "limit",
+        "maxChars",
+        "offset"
       ]
     },
     "write_document": {
       "required": [
-        "content"
+        "documentId",
+        "graphId"
       ],
       "properties": [
+        "agent",
         "awaitDurable",
-        "await_durable",
         "comments",
         "content",
         "documentId",
-        "document_id",
+        "expectedRevision",
         "format",
         "graphId",
-        "graph_id"
+        "parentId",
+        "tiptapJson",
+        "title"
       ]
     },
     "read_blocks": {
@@ -247,12 +248,18 @@
       ],
       "properties": [
         "blockId",
+        "blockType",
+        "checked",
+        "detail",
         "documentId",
         "format",
         "graphId",
+        "headingLevel",
         "includeIds",
         "limit",
-        "offset"
+        "offset",
+        "queries",
+        "textContains"
       ]
     },
     "document_digest": {
@@ -263,21 +270,22 @@
       "properties": [
         "documentId",
         "graphId",
+        "includeMemories",
         "topValued"
       ]
     },
     "value": {
       "required": [],
       "properties": [
+        "atMs",
         "blockId",
-        "block_id",
         "documentId",
-        "document_id",
         "graphId",
-        "graph_id",
         "importance",
+        "operationId",
         "tags",
         "valence",
+        "valuationEventId",
         "valuations"
       ]
     },
@@ -285,14 +293,10 @@
       "required": [],
       "properties": [
         "blockId",
-        "block_id",
         "documentId",
-        "document_id",
         "graphId",
-        "graph_id",
         "limit",
         "minScore",
-        "min_score",
         "valence"
       ]
     },
@@ -300,9 +304,7 @@
       "required": [],
       "properties": [
         "documentId",
-        "document_id",
         "graphId",
-        "graph_id",
         "limit",
         "valence"
       ]
@@ -342,20 +344,19 @@
         "graphId"
       ],
       "properties": [
+        "agent",
         "artifactId",
         "artifactPath",
-        "artifact_id",
-        "artifact_path",
         "as",
         "blockId",
         "blocks",
         "content",
         "documentId",
+        "expectedRevision",
         "format",
         "graphId",
         "index",
         "operationId",
-        "operation_id",
         "position",
         "region",
         "tiptapJson"
@@ -367,10 +368,12 @@
         "graphId"
       ],
       "properties": [
+        "agent",
         "attrs",
         "blockId",
         "documentId",
         "edits",
+        "expectedRevision",
         "graphId"
       ]
     },
@@ -380,8 +383,7 @@
       ],
       "properties": [
         "documentIds",
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "find_replace": {
@@ -398,13 +400,14 @@
         "documents",
         "extras",
         "find",
-        "geistItems",
         "folderId",
+        "geistItems",
         "graphId",
-        "graph_id",
         "includeTitles",
         "limit",
         "matches",
+        "proof",
+        "redact",
         "regex",
         "replacement",
         "restorePoint",
@@ -419,8 +422,10 @@
         "operations"
       ],
       "properties": [
+        "agent",
         "blockId",
         "documentId",
+        "expectedRevision",
         "graphId",
         "operations"
       ]
@@ -428,24 +433,20 @@
     "edit_comment": {
       "required": [
         "action",
-        "comment_id",
-        "document_id"
+        "commentId",
+        "documentId"
       ],
       "properties": [
         "action",
+        "agent",
         "author",
         "blockId",
-        "block_id",
         "commentId",
-        "comment_id",
         "documentId",
-        "document_id",
         "find",
         "graphId",
-        "graph_id",
         "occurrence",
         "quotedText",
-        "quoted_text",
         "resolved",
         "text"
       ]
@@ -456,9 +457,11 @@
         "graphId"
       ],
       "properties": [
+        "agent",
         "blockId",
         "blockIds",
         "documentId",
+        "expectedRevision",
         "graphId"
       ]
     },
@@ -502,8 +505,6 @@
       "properties": [
         "artifactId",
         "artifactPath",
-        "artifact_id",
-        "artifact_path",
         "direction",
         "documentId",
         "graphId",
@@ -514,46 +515,34 @@
     "create_wires": {
       "required": [],
       "properties": [
+        "agent",
         "artifactPath",
-        "artifact_path",
         "bidirectional",
         "graphId",
-        "graph_id",
         "predicate",
         "region",
         "sourceBlockId",
         "sourceDocumentId",
         "sourceMarkId",
-        "source_block_id",
-        "source_document_id",
-        "source_mark_id",
+        "targetArtifactId",
         "targetBlockId",
         "targetDocumentId",
         "targetGraphId",
         "targetMarkId",
         "targetRegion",
-        "target_block_id",
-        "target_document_id",
-        "target_graph_id",
-        "target_mark_id",
-        "target_region",
         "wireId",
-        "wire_id",
         "wires"
       ]
     },
     "traverse_wires": {
       "required": [
-        "document_id"
+        "documentId"
       ],
       "properties": [
         "direction",
         "documentId",
-        "document_id",
         "graphId",
-        "graph_id",
         "maxDepth",
-        "max_depth",
         "predicate"
       ]
     },
@@ -563,7 +552,11 @@
         "title"
       ],
       "properties": [
+        "agent",
+        "dailyNoteDate",
+        "dailyNoteTimeZone",
         "documentId",
+        "documentKind",
         "graphId",
         "order",
         "parentId",
@@ -576,6 +569,7 @@
         "graphId"
       ],
       "properties": [
+        "agent",
         "documentId",
         "graphId"
       ]
@@ -586,6 +580,7 @@
         "name"
       ],
       "properties": [
+        "agent",
         "folderId",
         "graphId",
         "name",
@@ -600,43 +595,40 @@
         "graphId"
       ],
       "properties": [
+        "agent",
         "documentIds",
         "graphId",
         "order",
-        "parentId"
+        "parentId",
+        "targetGraphId"
       ]
     },
     "move_folder": {
       "required": [
-        "folder_id",
-        "graph_id"
+        "folderId",
+        "graphId"
       ],
       "properties": [
+        "agent",
         "folderId",
-        "folder_id",
         "graphId",
-        "graph_id",
         "newOrder",
-        "newParentId",
-        "new_order",
-        "new_parent_id"
+        "newParentId"
       ]
     },
     "rename": {
       "required": [
-        "entity_type",
-        "graph_id",
-        "new_name"
+        "entityType",
+        "graphId",
+        "newName"
       ],
       "properties": [
+        "agent",
+        "description",
         "entityId",
         "entityType",
-        "entity_id",
-        "entity_type",
         "graphId",
-        "graph_id",
-        "newName",
-        "new_name"
+        "newName"
       ]
     },
     "delete": {
@@ -644,52 +636,42 @@
         "type"
       ],
       "properties": [
+        "agent",
         "blockId",
         "blockIds",
-        "block_id",
-        "block_ids",
         "cascade",
         "documentId",
         "documentIds",
-        "document_id",
-        "document_ids",
+        "expectedRevision",
         "folderId",
-        "folder_id",
         "graphId",
-        "graph_id",
         "hard",
         "type",
         "wireId",
-        "wireIds",
-        "wire_id",
-        "wire_ids"
+        "wireIds"
       ]
     },
     "make_document_editable": {
       "required": [
-        "document_id"
+        "documentId"
       ],
       "properties": [
+        "agent",
         "documentId",
-        "document_id",
         "editable",
-        "graphId",
-        "graph_id"
+        "graphId"
       ]
     },
     "upload_artifact": {
       "required": [
-        "file_path"
+        "filePath"
       ],
       "properties": [
         "filePath",
-        "file_path",
         "graphId",
-        "graph_id",
         "label",
         "mode",
-        "parentId",
-        "parent_id"
+        "parentId"
       ]
     },
     "reference_artifact": {
@@ -698,22 +680,18 @@
       ],
       "properties": [
         "graphId",
-        "graph_id",
         "label",
         "parentId",
-        "parent_id",
         "path"
       ]
     },
     "ingest_artifact": {
       "required": [
-        "artifact_id"
+        "artifactId"
       ],
       "properties": [
         "artifactId",
-        "artifact_id",
         "graphId",
-        "graph_id",
         "mode",
         "title"
       ]
@@ -782,7 +760,6 @@
       "properties": [
         "cursor",
         "graphId",
-        "graph_id",
         "limit"
       ]
     },
@@ -792,16 +769,13 @@
       ],
       "properties": [
         "graphId",
-        "graph_id",
-        "restorePointId",
-        "restore_point_id"
+        "restorePointId"
       ]
     },
     "create_restore_point": {
       "required": [],
       "properties": [
         "graphId",
-        "graph_id",
         "label",
         "trigger"
       ]
@@ -813,9 +787,7 @@
       "properties": [
         "against",
         "graphId",
-        "graph_id",
-        "restorePointId",
-        "restore_point_id"
+        "restorePointId"
       ]
     },
     "delete_restore_point": {
@@ -824,9 +796,7 @@
       ],
       "properties": [
         "graphId",
-        "graph_id",
-        "restorePointId",
-        "restore_point_id"
+        "restorePointId"
       ]
     },
     "restore_to_restore_point": {
@@ -835,11 +805,8 @@
       ],
       "properties": [
         "dryRun",
-        "dry_run",
         "graphId",
-        "graph_id",
-        "restorePointId",
-        "restore_point_id"
+        "restorePointId"
       ]
     },
     "get_restore_operation": {
@@ -848,9 +815,7 @@
       ],
       "properties": [
         "graphId",
-        "graph_id",
-        "operationId",
-        "operation_id"
+        "operationId"
       ]
     },
     "cancel_restore_operation": {
@@ -859,9 +824,7 @@
       ],
       "properties": [
         "graphId",
-        "graph_id",
-        "operationId",
-        "operation_id"
+        "operationId"
       ]
     }
   }

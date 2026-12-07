@@ -15,7 +15,13 @@ pub(crate) const MCP_SERVER_NAME: &str = "mycl-local";
 pub(crate) fn mcp_instructions(can_call: impl Fn(&str) -> bool) -> String {
     // The tools of `names` this key has, as "a", "a and b" or "a, b and c".
     let named = |names: &[&str]| -> Option<String> {
-        let have: Vec<&str> = names.iter().copied().filter(|name| can_call(name)).collect();
+        // Asked by the code's own names; written as the names the list shows.
+        let have: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| can_call(name))
+            .map(crate::mcp_tool_names::shown)
+            .collect();
         match have.as_slice() {
             [] => None,
             [one] => Some((*one).to_string()),
@@ -49,28 +55,32 @@ pub(crate) fn mcp_instructions(can_call: impl Fn(&str) -> bool) -> String {
     let mut steps: Vec<String> = Vec::new();
     if can_call("list_graphs") {
         steps.push(if can_call("set_home_graph") {
-            "If a tool says there is no home graph, call list_graphs, then set_home_graph."
+            "If a tool says there is no home graph, call graph_list, then graph_switch."
                 .to_string()
         } else {
-            "If a tool says there is no home graph, call list_graphs and pass graph_id."
+            "If a tool says there is no home graph, call graph_list and pass graphId."
                 .to_string()
         });
     }
     let mut finding: Vec<&str> = Vec::new();
     if can_call("get_workspace") {
-        finding.push("get_workspace shows the folders and documents.");
+        finding.push("doc_list shows the folders and documents.");
     }
-    if can_call("search_documents") {
-        finding.push("search_documents finds documents by title.");
-    }
-    if can_call("search_blocks") {
-        finding.push("search_blocks finds blocks by their text.");
+    if can_call("search") {
+        finding.push("search finds documents by title and blocks by their words, each with its ids.");
+    } else {
+        if can_call("search_documents") {
+            finding.push("search_documents finds documents by title.");
+        }
+        if can_call("search_blocks") {
+            finding.push("search_blocks finds blocks by their text.");
+        }
     }
     if !finding.is_empty() {
         steps.push(finding.join(" "));
     }
     if can_call("read_document") {
-        let mut step = "read_document returns a document with its wires.".to_string();
+        let mut step = "doc_read returns a document with its wires.".to_string();
         if let Some(tools) = named(&["edit_block_text", "update_blocks", "insert_blocks"]) {
             step.push_str(&format!(
                 " To edit, prefer {tools} to rewriting a whole document. Edits appear live \
@@ -146,14 +156,14 @@ mod tests {
         for part in [
             "Mycl is a local knowledge graph",
             "wire them with the most specific predicate",
-            "1. If a tool says there is no home graph, call list_graphs, then set_home_graph.",
-            "2. get_workspace shows the folders and documents. search_documents finds",
-            "To edit, prefer edit_block_text, update_blocks and insert_blocks to rewriting",
+            "1. If a tool says there is no home graph, call graph_list, then graph_switch.",
+            "2. doc_list shows the folders and documents. search finds documents by title and blocks by their words",
+            "To edit, prefer block_edit_text, block_set_attributes and block_insert to rewriting",
             "Geist. These are the graph's memory tools.",
             "- Memory queue (remember and recall)",
             "- Song (music and sing)",
-            "- Diary (diary and read_diary)",
-            "- Salience (value and get_important_blocks)",
+            "- Diary (diary_write and diary_read)",
+            "- Salience (value and important_blocks)",
             "The graph belongs to the person.",
         ] {
             assert!(text.contains(part), "missing: {part}\n{text}");
@@ -181,9 +191,9 @@ mod tests {
         ];
         let text = mcp_instructions(|name| read_only.contains(&name));
         for absent in [
-            "set_home_graph",
+            "graph_switch",
             "wire them",
-            "edit_block_text",
+            "block_edit_text",
             "remember",
             "sing",
             "add a verse",
@@ -192,7 +202,7 @@ mod tests {
         ] {
             assert!(!text.contains(absent), "{absent:?} offered to a read-only key:\n{text}");
         }
-        assert!(text.contains("call list_graphs and pass graph_id."));
+        assert!(text.contains("call graph_list and pass graphId."));
         assert!(text.contains("- Memory queue (recall): quick notes to find later.\n"));
         assert!(text.contains("- Song (music): a short poem"));
     }
@@ -203,17 +213,17 @@ mod tests {
         let has = ["search_blocks", "read_document", "insert_blocks", "recall", "music"];
         let text = mcp_instructions(|name| has.contains(&name));
         for absent in [
-            "get_workspace",
+            "doc_list",
             "search_documents",
-            "edit_block_text",
-            "update_blocks",
+            "block_edit_text",
+            "block_set_attributes",
             "remember",
             "sing",
-            "list_graphs",
+            "graph_list",
         ] {
             assert!(!text.contains(absent), "{absent:?} named to a key without it:\n{text}");
         }
-        assert!(text.contains("To edit, prefer insert_blocks to rewriting a whole document."));
+        assert!(text.contains("To edit, prefer block_insert to rewriting a whole document."));
     }
 
     #[test]

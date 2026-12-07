@@ -98,8 +98,126 @@ pub(super) fn mcp_local_search_documents(
         "mode": mode,
         "results": results,
         "total": results.len(),
+        // Every title that matched, before limit: search says how many more.
+        "matches": scored.len(),
     }))
 }
+
+/// search: titles and blocks in one call (design note
+/// search-merge-design-note-2026-12-04, Eschaton's word 2026-12-04). `in`
+/// chooses titles, blocks or both (the default; blocks alone when docFilter
+/// names a document). Titles use the whole ladder of search_documents;
+/// blocks the modes of search_blocks. Each list says what lies past its
+/// limit: moreDocuments counts the titles not shown, moreBlocks the blocks
+/// that matched by words and are not shown (at least that many more match).
+/// Rows carry only what an agent reads.
+pub(super) fn mcp_local_search(
+    app: AppHandle,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let graph_id = mcp_required_graph_id(arguments)?;
+    let queries = mcp_query_terms(arguments)?;
+    let doc_filter = mcp_arg_string(arguments, &["docFilter"]);
+    let scope = mcp_arg_string(arguments, &["in"])
+        .unwrap_or_else(|| if doc_filter.is_some() { "blocks" } else { "both" }.to_string());
+    let (titles, blocks) = match scope.as_str() {
+        "both" => (true, true),
+        "titles" => (true, false),
+        "blocks" => (false, true),
+        other => return Err(format!("in is titles, blocks or both, not {other}")),
+    };
+    if titles && doc_filter.is_some() {
+        return Err("docFilter narrows blocks to one document; titles are searched across the graph, so send in: blocks".to_string());
+    }
+    let mode = mcp_arg_string(arguments, &["mode"]).unwrap_or_else(|| "hybrid".to_string());
+    if !matches!(mode.as_str(), "hybrid" | "lexical" | "semantic") {
+        return Err(format!("mode is hybrid, lexical or semantic, not {mode}"));
+    }
+    // Her limits (2026-12-04): 5 titles and 10 blocks together; a list asked
+    // for alone gets more room. The kits send their own.
+    let document_limit =
+        mcp_arg_usize(arguments, &["documentLimit"], if blocks { 5 } else { 10 }).clamp(1, SEARCH_LIST_MAX);
+    let block_limit =
+        mcp_arg_usize(arguments, &["blockLimit"], if titles { 10 } else { 15 }).clamp(1, SEARCH_LIST_MAX);
+
+    let mut response = serde_json::json!({ "graphId": graph_id, "queries": queries });
+    if titles {
+        let found = mcp_local_search_documents(
+            app.clone(),
+            &serde_json::json!({ "graphId": graph_id, "queries": queries, "mode": "auto", "limit": document_limit }),
+        )?;
+        let rows = found["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|hit| {
+                serde_json::json!({
+                    "documentId": hit["documentId"],
+                    "title": hit["title"],
+                    "updatedAt": hit["updatedAt"],
+                    "blockCount": hit["blockCount"],
+                    "match": hit["match"],
+                    // 1 exact, 0.9 title start, 0.75 in the title, 0.7 in
+                    // the id, below that shared words.
+                    "score": hit["score"],
+                })
+            })
+            .collect::<Vec<_>>();
+        let matched = found["matches"].as_u64().unwrap_or(rows.len() as u64);
+        response["moreDocuments"] = serde_json::json!(matched.saturating_sub(rows.len() as u64));
+        response["documents"] = serde_json::json!(rows);
+    }
+    if blocks {
+        let mut found = mcp_local_search_blocks(
+            app,
+            &serde_json::json!({
+                "graphId": graph_id,
+                "queries": queries,
+                "mode": mode,
+                "limit": block_limit,
+                "docFilter": doc_filter,
+            }),
+        )?;
+        let hits = found["results"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        // The meaning half always has more, so "more" counts the blocks that
+        // matched by words and are not shown (her framing, 2026-12-04): at
+        // least that many more match. Blocks held back by the three-per-
+        // document cap count, since docFilter reaches them. Semantic mode
+        // has no such count, and says none.
+        if let Some(lexical) = found["lexical_matches"].as_u64() {
+            let shown = hits
+                .iter()
+                .filter(|hit| matches!(hit["matchSource"].as_str(), Some("lexical" | "both")))
+                .count() as u64;
+            response["moreBlocks"] = serde_json::json!(lexical.saturating_sub(shown));
+        }
+        response["blocks"] = serde_json::json!(hits
+            .into_iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "documentId": hit["documentId"],
+                    "title": hit["documentTitle"],
+                    "blockId": hit["blockId"],
+                    "type": hit["blockType"],
+                    "text": hit["content"],
+                    "match": hit["query"],
+                    "matchSource": hit["matchSource"],
+                })
+            })
+            .collect::<Vec<_>>());
+        response["mode"] = serde_json::json!(mode);
+        if !found["semantic_error"].is_null() {
+            response["semanticError"] = found["semantic_error"].take();
+        }
+        if !found["salience_error"].is_null() {
+            response["salienceError"] = found["salience_error"].take();
+        }
+    }
+    Ok(response)
+}
+
+/// The most either list of search shows in one call.
+const SEARCH_LIST_MAX: usize = 50;
 
 /// Title/ID match ladder: exact > title prefix > title substring > id
 /// substring > fuzzy token overlap. Returns None for no match. The fuzzy
@@ -452,6 +570,10 @@ pub(super) fn mcp_local_search_blocks(
         Vec::new()
     };
 
+    // Every block that matched by words, one per block: complete, unlike the
+    // meaning half, which always has more. search's moreBlocks counts from it.
+    let lexical_matches = (mode != "semantic").then_some(lexical_hits.len());
+
     drop(timing);
     let timing = crate::search_timing::stage("semantic_total");
     let semantic_lists: Vec<(String, Vec<SemanticSearchHit>)> =
@@ -619,6 +741,7 @@ pub(super) fn mcp_local_search_blocks(
         "doc_filter": doc_filter,
         "results": results,
         "total": results.len(),
+        "lexical_matches": lexical_matches,
         "semantic_error": semantic_error,
         "salience_error": salience_error,
     }))

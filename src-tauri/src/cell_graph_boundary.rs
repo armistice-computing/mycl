@@ -483,6 +483,31 @@ impl CellGraphBoundary {
         ))
     }
 
+    /// The class of a tool for a key limited to some graphs
+    /// (`key_graph_limit`). It reads the policy itself, so it answers in the
+    /// desktop app too, where no cell is bound and `mcp_graph_scoped` is
+    /// empty. A tool the policy does not name has no class and is refused.
+    pub(crate) fn key_tool_class(
+        &self,
+        tool_name: &str,
+    ) -> Option<crate::key_graph_limit::KeyToolClass> {
+        use crate::key_graph_limit::KeyToolClass;
+        let policy = &self.policy;
+        if policy.mcp_profile_denied.contains(tool_name) {
+            Some(KeyToolClass::ProfileWide)
+        } else if policy.mcp_job_graph.contains(tool_name) {
+            Some(KeyToolClass::JobBound)
+        } else if policy.mcp_operation_guarded.contains(tool_name) {
+            Some(KeyToolClass::OperationGuarded)
+        } else if policy.mcp_global.contains(tool_name) {
+            Some(KeyToolClass::Global)
+        } else if policy.mcp_graph_scoped.contains(tool_name) {
+            Some(KeyToolClass::GraphScoped)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn mcp_tool_visible(&self, tool_name: &str) -> bool {
         !self.is_enabled()
             || !matches!(

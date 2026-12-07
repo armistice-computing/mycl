@@ -44,6 +44,13 @@ fn parse_value_weights_text(text: &str) -> Result<BTreeMap<String, f64>, String>
     let mut accept = |key: &str, value: Option<f64>, raw: &str| {
         if !known.contains_key(key) {
             problems.push(format!("unknown weight \"{key}\""));
+        } else if key == "half_life_days" && value.is_some_and(|value| value <= 0.0) {
+            // Scoring clamps it to almost zero, which silently ends decay.
+            problems.push(format!("half_life_days must be more than 0, not {raw}"));
+        } else if value.is_some_and(|value| value < 0.0) {
+            // A negative weight turns the person's ranking upside down; every
+            // default is zero or more (Eschaton, 2026-12-05).
+            problems.push(format!("{key} must be 0 or more, not {raw}"));
         } else if let Some(value) = value.filter(|value| value.is_finite()) {
             parsed.insert(key.to_string(), value);
         } else {
@@ -91,6 +98,21 @@ fn parse_value_weights_text(text: &str) -> Result<BTreeMap<String, f64>, String>
     Ok(parsed)
 }
 
+/// The settings before the last change, so an agent (or the person) can put
+/// them back by sending them to revaluate (Eschaton, 2026-12-05). Null when
+/// the settings were never changed.
+fn previous_settings(store: &crate::salience_value_store::LocalValueStore) -> serde_json::Value {
+    store.config_history.last().map_or(serde_json::Value::Null, |archive| {
+        serde_json::json!({
+            "changedAt": archive.archived_at,
+            "changed": archive.updated,
+            "importancePrompt": archive.config.importance_prompt,
+            "valencePrompt": archive.config.valence_prompt,
+            "weights": archive.config.weights,
+        })
+    })
+}
+
 pub(super) fn mcp_local_revaluate(
     app: AppHandle,
     arguments: &serde_json::Value,
@@ -99,29 +121,52 @@ pub(super) fn mcp_local_revaluate(
     let graph_dir = existing_graph_dir(&app, &graph_id)?;
     let observer =
         mcp_arg_string(arguments, &["observer_agent_id", "observerAgentId"]).unwrap_or_default();
+    let importance_prompt = mcp_arg_string(arguments, &["importance_prompt", "importancePrompt"]);
+    let valence_prompt = mcp_arg_string(arguments, &["valence_prompt", "valencePrompt"]);
+    let weights = mcp_arg_string(arguments, &["weights"])
+        .map(|text| parse_value_weights_text(&text))
+        .transpose()?;
+    // A call with nothing to change is a read: no lock, no write (revaluate
+    // replaced get_values for agents, 2026-12-05).
+    if importance_prompt.is_none() && valence_prompt.is_none() && weights.is_none() {
+        let store = read_value_store_for(&graph_dir, &graph_id, &observer)?;
+        return Ok(serde_json::json!({
+            "success": true,
+            "updated": [],
+            "config": local_value_config_json(&graph_id, &store),
+            "previous": previous_settings(&store),
+        }));
+    }
     let _value_guard = crate::salience_value_store::value_mutation_guard()?;
     let mut store = read_value_store_for(&graph_dir, &graph_id, &observer)?;
     let mut updated = Vec::new();
     let original = store.config.clone();
 
-    if let Some(importance_prompt) =
-        mcp_arg_string(arguments, &["importance_prompt", "importancePrompt"])
-    {
+    // Only what differs counts as a change, so sending the settings back as
+    // they are adds no history entry and rescores nothing.
+    if let Some(importance_prompt) = importance_prompt.filter(|prompt| *prompt != store.config.importance_prompt) {
         store.config.importance_prompt = importance_prompt;
         updated.push("importance_prompt".to_string());
     }
-    if let Some(valence_prompt) = mcp_arg_string(arguments, &["valence_prompt", "valencePrompt"]) {
+    if let Some(valence_prompt) = valence_prompt.filter(|prompt| *prompt != store.config.valence_prompt) {
         store.config.valence_prompt = valence_prompt;
         updated.push("valence_prompt".to_string());
     }
-    if let Some(weights_text) = mcp_arg_string(arguments, &["weights"]) {
-        for (key, value) in parse_value_weights_text(&weights_text)? {
+    if let Some(weights) = weights {
+        let mut changed = false;
+        for (key, value) in weights {
+            if store.config.weights.get(&key) == Some(&value) {
+                continue;
+            }
             if key == "half_life_days" {
                 store.config.temporal_half_life_days = value;
             }
             store.config.weights.insert(key, value);
+            changed = true;
         }
-        updated.push("weights".to_string());
+        if changed {
+            updated.push("weights".to_string());
+        }
     }
 
     normalize_value_config(&mut store.config);
@@ -146,6 +191,7 @@ pub(super) fn mcp_local_revaluate(
         "success": true,
         "updated": updated,
         "config": local_value_config_json(&graph_id, &store),
+        "previous": previous_settings(&store),
     }))
 }
 

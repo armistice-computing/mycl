@@ -2,4 +2,4 @@
 # suite (src-tauri/src/importer_version_guard_tests.rs) fails when either no
 # longer matches, and tells you what to write here. Read its message first: it
 # asks whether the version must go up.
-0.6.0 de57043f4c6005cab5ab017e
+0.6.0 eef8950792432f380619f3f1

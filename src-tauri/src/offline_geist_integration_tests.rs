@@ -19,6 +19,14 @@ use serde_json::{json, Value};
 use std::{ffi::OsString, fs, path::PathBuf, sync::Arc};
 use tower::ServiceExt;
 
+/// A key limited to some graphs, through these same routes and helpers.
+#[path = "key_graph_limit_route_tests.rs"]
+mod key_graph_limit_route_tests;
+
+/// The compact and minimal kits, through these same routes and helpers.
+#[path = "mcp_kits_route_tests.rs"]
+mod mcp_kits_route_tests;
+
 const OWNER_TOKEN: &str = "offline-geist-test-owner";
 const GRAPH: &str = "offline-geist-integration";
 const AGENT: &str = "epsilon-integration";
@@ -330,11 +338,18 @@ async fn named_hivemind_http_memory_preserves_credential_provenance_and_revocati
     assert_eq!(first["success"], true);
     assert_eq!(first["content"], "continuity from credential");
     assert_eq!(first["rememberer"], actor);
+    // Another author's name is refused to an ordinary key, and nothing is
+    // saved (it was once accepted and ignored; `mcp_parameter_gate`). The
+    // key's own name is no request, and the credential is still the author.
+    let forged = rpc(&app, token, "tools/call", json!({"name":"remember","arguments":{"content":"a forged note","agent":"forged-agent"}})).await;
+    assert!(forged["error"]["message"].as_str().unwrap_or_default().contains("agent is for developer keys"), "{forged}");
+    let after_forgery = call(&app, token, "recall", json!({"query":"a forged note"})).await;
+    assert_eq!(after_forgery["count"], 0, "the refused note was not saved: {after_forgery}");
     let spoofed = call(
         &app,
         token,
         "remember",
-        json!({"content":"continuity despite agent spoof","agent":"forged-agent"}),
+        json!({"content":"continuity despite agent spoof","agent":AGENT}),
     )
     .await;
     assert_eq!(spoofed["success"], true);
@@ -492,6 +507,139 @@ async fn memory_anchors_round_trip_without_changing_attention_or_workspace() {
     assert_eq!(fs::read(&path).unwrap(),persisted);
 }
 
+/// block_read's xml is the editor's own: a block read with its marks can be
+/// inserted elsewhere with them, and the page, filter and batch modes answer
+/// over the route by the listed name.
+#[tokio::test]
+async fn block_read_xml_round_trips_through_insert_with_its_marks() {
+    let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap_or_else(|p| p.into_inner());
+    let profile = IsolatedProfile::new();let state = test_state(&profile);
+    let app = crate::loopback_mcp_routes::loopback_mcp_router().merge(crate::loopback_owner_routes::loopback_owner_router()).with_state(state.clone());
+    call(&app, OWNER_TOKEN, "write_document", json!({"graphId":GRAPH,"documentId":"blocks-probe","content":"# Title\n\nA **bold** word and a [link](https://example.org).\n\n- [x] done\n- [ ] open","format":"markdown"})).await;
+    let page = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe","format":"xml"})).await;
+    let xml = page["blocks"][1]["content"].as_str().unwrap().to_string();
+    assert!(xml.contains("<bold>bold</bold>") && xml.contains("href=\"https://example.org\""), "{page}");
+    assert!(page.get("approximate").is_none(), "{page}");
+    let markdown = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe","format":"markdown","limit":2})).await;
+    assert_eq!(markdown["blocks"][0]["content"], "# Title", "{markdown}");
+    assert!(markdown["blocks"][1]["content"].as_str().unwrap().contains("**bold**"), "{markdown}");
+    call(&app, OWNER_TOKEN, "write_document", json!({"graphId":GRAPH,"documentId":"blocks-copy","content":"First","format":"markdown"})).await;
+    let inserted = call(&app, OWNER_TOKEN, "insert_blocks", json!({"graphId":GRAPH,"documentId":"blocks-copy","content":xml,"format":"xml"})).await;
+    let copied = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-copy","format":"xml","offset":-1})).await;
+    let copy = copied["blocks"][0]["content"].as_str().unwrap();
+    assert!(copy.contains("<bold>bold</bold>") && copy.contains("href=\"https://example.org\""), "{inserted} {copied}");
+    // A copy into another document keeps the block's id; values and wires
+    // key on document and block together, so that is two blocks, not one.
+    assert_eq!(copied["blocks"][0]["blockId"], page["blocks"][1]["blockId"], "{copied}");
+    // Into its own document the same XML inserts nothing (block_insert keeps
+    // a block the document already has); without its id it is a new block.
+    let before = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe"})).await;
+    let again = call(&app, OWNER_TOKEN, "insert_blocks", json!({"graphId":GRAPH,"documentId":"blocks-probe","content":xml,"format":"xml"})).await;
+    let after = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe"})).await;
+    assert_eq!(after["total_blocks"], before["total_blocks"], "{again} {after}");
+    let id = page["blocks"][1]["blockId"].as_str().unwrap();
+    let anonymous = xml.replace(&format!(" data-block-id=\"{id}\""), "");
+    call(&app, OWNER_TOKEN, "insert_blocks", json!({"graphId":GRAPH,"documentId":"blocks-probe","content":anonymous,"format":"xml"})).await;
+    let copied_here = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe","format":"xml","textContains":"bold word"})).await;
+    assert_eq!(copied_here["matches"], 2, "{copied_here}");
+    assert_ne!(copied_here["blocks"][0]["blockId"], copied_here["blocks"][1]["blockId"]);
+    assert!(copied_here["blocks"][1]["content"].as_str().unwrap().contains("<bold>bold</bold>"), "{copied_here}");
+    assert_eq!(after["nextOffset"], serde_json::Value::Null);
+    assert_eq!(after["next_offset"], serde_json::Value::Null, "both spellings, for the kits and for agents");
+    let todos = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe","checked":false})).await;
+    assert_eq!(todos["matches"], 1, "{todos}");
+    assert_eq!(todos["blocks"][0]["content"], "open");
+    let batch = call(&app, OWNER_TOKEN, "block_read", json!({"graphId":GRAPH,"documentId":"blocks-probe","queries":[{"blockType":"heading"},{"blockType":"todo"}]})).await;
+    assert_eq!(batch["results"][0]["matches"], 1, "{batch}");
+    assert_eq!(batch["results"][1]["matches"], 2, "{batch}");
+    for bad in [json!([{"type":"todo"}]), json!([{"headingLevel":"2"}]), json!([{"blockType":"headings"}])] {
+        let refused = rpc(&app, OWNER_TOKEN, "tools/call", json!({"name":"block_read","arguments":{"graphId":GRAPH,"documentId":"blocks-probe","queries":bad}})).await;
+        assert!(refused.get("error").is_some(), "a wrong filter inside queries is refused: {refused}");
+    }
+    // The list shows block_read and leaves out the two it does the work of;
+    // a call by their names still reaches them.
+    let listed = rpc(&app, OWNER_TOKEN, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+    assert!(names.contains(&"block_read"), "{names:?}");
+    assert!(!names.contains(&"read_blocks") && !names.contains(&"get_block") && !names.contains(&"query_blocks"), "{names:?}");
+    let one = call(&app, OWNER_TOKEN, "get_block", json!({"graphId":GRAPH,"documentId":"blocks-probe","blockId":id})).await;
+    assert_eq!(one["block"]["blockId"], id, "{one}");
+    let found = call(&app, OWNER_TOKEN, "query_blocks", json!({"graphId":GRAPH,"documentId":"blocks-probe","blockType":"heading"})).await;
+    assert_eq!(found["totalMatches"], 1, "{found}");
+}
+
+/// search: titles and blocks in one call, each list saying what lies past
+/// its limit; in and docFilter narrow it; the list shows search and leaves
+/// out the two it does the work of.
+#[tokio::test]
+async fn search_finds_titles_and_blocks_and_says_when_there_are_more() {
+    let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap_or_else(|p| p.into_inner());
+    let profile = IsolatedProfile::new();let state = test_state(&profile);
+    let app = crate::loopback_mcp_routes::loopback_mcp_router().merge(crate::loopback_owner_routes::loopback_owner_router()).with_state(state.clone());
+    for n in 0..7 {
+        call(&app, OWNER_TOKEN, "write_document", json!({"graphId":GRAPH,"documentId":format!("lantern-{n}"),"title":format!("Lantern notes {n}"),"content":"The lantern burns low.\n\nA lantern by the door.\n\nOne more lantern line.\n\nNothing here.","format":"markdown"})).await;
+    }
+    let both = call(&app, OWNER_TOKEN, "search", json!({"graphId":GRAPH,"query":"lantern","mode":"lexical"})).await;
+    assert_eq!(both["documents"].as_array().unwrap().len(), 5, "{both}");
+    assert_eq!(both["moreDocuments"], 2, "{both}");
+    assert_eq!(both["blocks"].as_array().unwrap().len(), 10, "{both}");
+    assert_eq!(both["moreBlocks"], 11, "21 blocks hold the word and 10 are shown: {both}");
+    let block = &both["blocks"][0];
+    assert!(block["blockId"].is_string() && block["documentId"].is_string() && block["text"].as_str().unwrap().to_lowercase().contains("lantern"), "{block}");
+    let titles = call(&app, OWNER_TOKEN, "search", json!({"graphId":GRAPH,"query":"lantern notes","in":"titles"})).await;
+    assert_eq!(titles["documents"].as_array().unwrap().len(), 7, "titles alone get 10: {titles}");
+    assert_eq!(titles["moreDocuments"], 0);
+    assert!(titles.get("blocks").is_none());
+    let one = call(&app, OWNER_TOKEN, "search", json!({"graphId":GRAPH,"query":"lantern","mode":"lexical","docFilter":"lantern-3"})).await;
+    assert!(one.get("documents").is_none(), "docFilter means blocks: {one}");
+    assert_eq!(one["blocks"].as_array().unwrap().len(), 3, "{one}");
+    assert_eq!(one["moreBlocks"], 0);
+    assert!(one["blocks"].as_array().unwrap().iter().all(|hit| hit["documentId"] == "lantern-3"));
+    // One document holding the word twenty times: three are shown (the cap
+    // per document) and the other seventeen are counted, for docFilter.
+    let many = (0..20).map(|n| format!("Ember line {n}.")).collect::<Vec<_>>().join("\n\n");
+    call(&app, OWNER_TOKEN, "write_document", json!({"graphId":GRAPH,"documentId":"ember","title":"Fire","content":many,"format":"markdown"})).await;
+    let ember = call(&app, OWNER_TOKEN, "search", json!({"graphId":GRAPH,"query":"ember","mode":"lexical","in":"blocks"})).await;
+    assert_eq!(ember["blocks"].as_array().unwrap().len(), 3, "{ember}");
+    assert_eq!(ember["moreBlocks"], 17, "{ember}");
+    let refused = rpc(&app, OWNER_TOKEN, "tools/call", json!({"name":"search","arguments":{"graphId":GRAPH,"query":"lantern","in":"titles","docFilter":"lantern-3"}})).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    let listed = rpc(&app, OWNER_TOKEN, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+    assert!(names.contains(&"search"), "{names:?}");
+    assert!(!names.contains(&"search_documents") && !names.contains(&"search_blocks"), "{names:?}");
+    // job_read is get_job_status by its listed name; get_job_result leaves
+    // the list beside it.
+    assert!(names.contains(&"job_read"), "{names:?}");
+    assert!(!names.contains(&"get_job_status") && !names.contains(&"get_job_result"), "{names:?}");
+    // revaluate with no changes reads the scoring and writes nothing;
+    // get_values leaves the list beside it (2026-12-05).
+    assert!(names.contains(&"revaluate") && !names.contains(&"get_values"), "{names:?}");
+    let read = call(&app, OWNER_TOKEN, "revaluate", json!({"graphId":GRAPH})).await;
+    assert_eq!(read["updated"], json!([]), "{read}");
+    assert!(read["config"].is_object(), "{read}");
+    let same = call(&app, OWNER_TOKEN, "get_values", json!({"graphId":GRAPH})).await;
+    assert_eq!(read["config"], same, "the old name still answers with the same settings");
+    // Sending a setting as it already is changes nothing; a real change
+    // counts; a half-life of zero is refused (angel review, 2026-12-05).
+    let weight = read["config"]["weights"]["importance_weight"].as_f64().expect("importance_weight");
+    let echo = call(&app, OWNER_TOKEN, "revaluate", json!({"graphId":GRAPH,"weights":format!("importance_weight: {weight}")})).await;
+    assert_eq!(echo["updated"], json!([]), "{echo}");
+    let changed = call(&app, OWNER_TOKEN, "revaluate", json!({"graphId":GRAPH,"weights":format!("importance_weight: {}", weight + 0.1)})).await;
+    assert_eq!(changed["updated"], json!(["weights"]), "{changed}");
+    // previous holds the settings before that change, to put them back.
+    assert_eq!(changed["previous"]["weights"]["importance_weight"].as_f64(), Some(weight), "{changed}");
+    assert_eq!(changed["previous"]["changed"], json!(["weights"]));
+    let undone = call(&app, OWNER_TOKEN, "revaluate", json!({"graphId":GRAPH,"weights":format!("importance_weight: {weight}")})).await;
+    assert_eq!(undone["config"]["weights"]["importance_weight"].as_f64(), Some(weight), "{undone}");
+    let negative = rpc(&app, OWNER_TOKEN, "tools/call", json!({"name":"revaluate","arguments":{"graphId":GRAPH,"weights":"importance_weight: -0.3"}})).await;
+    assert!(negative.get("error").is_some() || negative["result"]["isError"] == true, "{negative}");
+    let refused = rpc(&app, OWNER_TOKEN, "tools/call", json!({"name":"revaluate","arguments":{"graphId":GRAPH,"weights":"half_life_days: 0"}})).await;
+    assert!(refused.get("error").is_some() || refused["result"]["isError"] == true, "{refused}");
+    let old = call(&app, OWNER_TOKEN, "search_documents", json!({"graphId":GRAPH,"query":"Lantern notes 3","mode":"exact"})).await;
+    assert_eq!(old["results"][0]["documentId"], "lantern-3", "the old name still answers: {old}");
+}
+
 #[tokio::test]
 async fn inline_valuations_apply_to_final_ids_and_preserve_literals_and_permissions() {
     let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap_or_else(|p| p.into_inner());
@@ -585,7 +733,7 @@ async fn diary_is_written_by_the_credential_hand_and_rides_recall() {
 
     let listed = rpc(&app, token, "tools/list", json!({})).await;
     let catalog = listed["result"]["tools"].as_array().expect("tool catalog");
-    for name in ["diary", "read_diary"] {
+    for name in ["diary_write", "diary_read"] {
         assert!(catalog.iter().any(|tool| tool["name"] == name), "{name} advertised to hivemind");
     }
 
@@ -604,11 +752,16 @@ async fn diary_is_written_by_the_credential_hand_and_rides_recall() {
     let before = call(&app, token, "recall", json!({"graph_id":GRAPH})).await;
     assert!(before.get("diary").is_none(), "an empty diary is silent in recall: {before}");
 
+    // Another author's name on a Diary entry is refused, and no entry is written.
+    let forged = rpc(&app, token, "tools/call", json!({"name":"diary","arguments":{"graph_id":GRAPH,"entry":"Written under a forged name.","agent":"forged-agent"}})).await;
+    assert!(forged["error"]["message"].as_str().unwrap_or_default().contains("agent is for developer keys"), "{forged}");
+    let after_forgery = call(&app, token, "recall", json!({"graph_id":GRAPH})).await;
+    assert!(after_forgery.get("diary").is_none(), "the refused entry was not written: {after_forgery}");
     let first = call(
         &app,
         token,
         "diary",
-        json!({"graph_id":GRAPH,"entry":"I opened the door and   left it open.  Nothing else for the next hand.","hand":"terminal","watch":"0x10","agent":"forged-agent"}),
+        json!({"graph_id":GRAPH,"entry":"I opened the door and   left it open.  Nothing else for the next hand.","hand":"terminal","watch":"0x10","agent":AGENT}),
     )
     .await;
     assert_eq!(first["success"], true, "{first}");
@@ -822,10 +975,10 @@ async fn mu_credential_writes_only_its_diary_comments_and_wires() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect::<Vec<_>>();
-    for present in ["diary", "read_diary", "edit_comment", "create_wires", "read_document", "recall", "music"] {
+    for present in ["diary_write", "diary_read", "block_comment", "wire_link", "doc_read", "recall", "music"] {
         assert!(names.contains(&present), "{present} advertised to mu");
     }
-    for absent in ["remember", "sing", "value", "write_document", "insert_blocks", "delete", "sparql_update"] {
+    for absent in ["remember", "sing", "value", "doc_write", "block_insert", "delete", "sparql_update"] {
         assert!(!names.contains(&absent), "{absent} withheld from mu");
     }
 
@@ -841,18 +994,21 @@ async fn mu_credential_writes_only_its_diary_comments_and_wires() {
     ] {
         let denied = rpc(&app, token, "tools/call", json!({"name":name,"arguments":arguments})).await;
         assert_eq!(denied["error"]["code"], -32602, "{name}: {denied}");
-        assert_eq!(denied["error"]["message"], crate::mcp_tool_dispatch::tool_outside_profile_message(name));
+        assert_eq!(denied["error"]["message"], crate::mcp_tool_names::in_prose(&crate::mcp_tool_dispatch::tool_outside_profile_message(name)));
     }
     // Every tool outside her list is refused by name, whatever scopes it would need.
     let allowed = crate::loopback_token_grants::MU_MCP_TOOLS;
     let owner_listed = rpc(&app, OWNER_TOKEN, "tools/list", json!({})).await;
     for tool in owner_listed["result"]["tools"].as_array().expect("owner catalog") {
+        // Listed under the name agents see; the profile names the tool as the code does.
         let name = tool["name"].as_str().unwrap();
-        if allowed.contains(&name) {
+        let internal = crate::mcp_tool_names::internal(name);
+        if allowed.contains(&internal) {
             continue;
         }
         let denied = rpc(&app, token, "tools/call", json!({"name":name,"arguments":{"graph_id":GRAPH}})).await;
-        assert_eq!(denied["error"]["message"], crate::mcp_tool_dispatch::tool_outside_profile_message(name), "{name}: {denied}");
+        let expected = crate::mcp_tool_names::in_prose(&crate::mcp_tool_dispatch::tool_outside_profile_message(internal));
+        assert_eq!(denied["error"]["message"], expected, "{name}: {denied}");
     }
     let memories = call(&app, OWNER_TOKEN, "recall", json!({"graph_id":GRAPH,"query":"must not persist"})).await;
     assert_eq!(memories["count"], 0, "{memories}");
@@ -865,18 +1021,26 @@ async fn mu_credential_writes_only_its_diary_comments_and_wires() {
     // Her Diary works and is attributed to her credential.
     let wrote = call(&app, token, "diary", json!({"graph_id":GRAPH,"entry":"Mu read the grant and found it held."})).await;
     assert_eq!(wrote["author"]["name"], "mu", "{wrote}");
-    // Her reading budget comes from her credential: asking for more doesn't widen it.
+    // Her reading budget comes from her credential as a default; she may ask for more.
     for n in 0..4 {
         call(&app, OWNER_TOKEN, "remember", json!({"graph_id":GRAPH,"content":format!("house memory {n}")})).await;
     }
-    let recalled = call(&app, token, "recall", json!({"graph_id":GRAPH,"limit":50})).await;
+    let recalled = call(&app, token, "recall", json!({"graph_id":GRAPH})).await;
     assert_eq!(recalled["memories"].as_array().map(Vec::len), Some(2), "{recalled}");
+    let more = call(&app, token, "recall", json!({"graph_id":GRAPH,"limit":3})).await;
+    assert_eq!(more["memories"].as_array().map(Vec::len), Some(3), "{more}");
+    // attune shows as many notes as recall: for the owner, recall's own default.
+    let owner_recall = call(&app, OWNER_TOKEN, "recall", json!({"graph_id":GRAPH})).await;
+    let owner_attune = call(&app, OWNER_TOKEN, "attune", json!({"graph_id":GRAPH})).await;
+    let count = |value: &Value| value["memories"].as_array().map(Vec::len).unwrap_or(0);
+    assert!(count(&owner_recall) >= 4, "{owner_recall}");
+    assert_eq!(count(&owner_attune["recall"]), count(&owner_recall), "{owner_attune}");
     // "Nothing for the next Mu" is an honest entry: explicit empty text is valid.
     let empty = call(&app, token, "diary", json!({"graph_id":GRAPH,"entry":""})).await;
     assert_eq!(empty["text"], "", "{empty}");
 
-    // attune(): the ritual's parts in the ritual's order, under her caps.
-    let attuned = call(&app, token, "attune", json!({"graph_id":GRAPH,"recallLimit":20,"diaryLimit":50})).await;
+    // attune(): the ritual's parts in the ritual's order, with her defaults.
+    let attuned = call(&app, token, "attune", json!({"graph_id":GRAPH})).await;
     let keys = attuned.as_object().expect("attune object").keys().map(String::as_str).collect::<Vec<_>>();
     assert_eq!(keys, ["graphId", "song", "recall", "importantBlocks"], "{attuned}");
     assert_eq!(attuned["recall"]["memories"].as_array().map(Vec::len), Some(2), "{attuned}");
@@ -1020,7 +1184,7 @@ async fn cross_graph_move_archives_content_without_wires_or_values() {
     let before = crate::document_service::read_document_cold(state.app.clone(), GRAPH.into(), "to-archive".into()).unwrap();
     let denied = crate::mcp_tool_dispatch::handle_mcp_tool_call(
         &state, Some(json!(1)), json!({"name":"move_documents", "arguments":{"graphId":GRAPH,"targetGraphId":"archive","documentIds":["to-archive"]}}),
-        &["mcp.tools.call".into(), "workspace.write.crdt".into()], None, None, None, crate::cell_graph_boundary::CellRole::Owner,
+        &["mcp.tools.call".into(), "workspace.write.crdt".into()], None, None, None, &[], crate::cell_graph_boundary::CellRole::Owner,
     ).await;
     assert!(serde_json::to_value(denied).unwrap().get("error").is_some());
     assert!(crate::document_service::read_document_cold(state.app.clone(), "archive".into(), "to-archive".into()).is_err());

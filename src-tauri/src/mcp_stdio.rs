@@ -16,7 +16,18 @@
 //! `GARDEN_MCP_URL` (skips the manifest), `GARDEN_LOOPBACK_MANIFEST`,
 //! `GARDEN_PROFILE_DIR`, `GARDEN_MCP_TIMEOUT_MS` (default 290 s),
 //! `GARDEN_MCP_DROP_STRUCTURED=1` (for clients that render structured content
-//! twice, such as Kimi Code).
+//! twice, such as Kimi Code), `GARDEN_MCP_WAIT_MS` (how long a request waits
+//! for an app that is not there; default 20 s).
+//!
+//! When the app is not running. A session can start before the app does (a
+//! computer restart brings the agent sessions back first). A client that gets
+//! an error at its handshake marks the server failed and never asks again, so
+//! the bridge never fails a handshake for that reason: a request waits a short
+//! time for the app, and if the app is still away, `initialize` is answered
+//! here and `tools/list` is answered with no tools. The bridge then watches
+//! for the app and, when it is there, sends `notifications/tools/list_changed`
+//! so the client fetches the real list. The same notice goes out when the app
+//! comes back at a new address, since a new build can bring new tools.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -30,6 +41,12 @@ const DEFAULT_TIMEOUT_MS: u64 = 290_000;
 const RESPONSE_VIEW_META: &str = "garden/responseView";
 const AGENT_VIEW: &str = "agent-v1";
 const MAX_IN_FLIGHT: usize = 64;
+const DEFAULT_WAIT_MS: u64 = 20_000;
+/// How often a waiting request looks for the app again.
+const WAIT_STEP: Duration = Duration::from_millis(500);
+/// How often the watcher looks for the app.
+const WATCH_STEP: Duration = Duration::from_secs(2);
+const LIST_CHANGED: &str = "notifications/tools/list_changed";
 
 /// Runs the bridge and returns true when the process was started for it;
 /// the caller then exits without building the app.
@@ -70,6 +87,7 @@ pub(crate) struct Env {
     pub manifest: Option<String>,
     pub profile_dir: Option<String>,
     pub timeout_ms: Option<String>,
+    pub wait_ms: Option<String>,
     pub drop_structured: bool,
     pub home: Option<String>,
     pub appdata: Option<String>,
@@ -85,6 +103,7 @@ impl Env {
             manifest: var("GARDEN_LOOPBACK_MANIFEST"),
             profile_dir: var("GARDEN_PROFILE_DIR"),
             timeout_ms: var("GARDEN_MCP_TIMEOUT_MS"),
+            wait_ms: var("GARDEN_MCP_WAIT_MS"),
             drop_structured: var("GARDEN_MCP_DROP_STRUCTURED").as_deref() == Some("1"),
             home: home_dir(),
             appdata: var("APPDATA"),
@@ -95,6 +114,12 @@ impl Env {
     fn timeout(&self) -> Duration {
         let ms = self.timeout_ms.as_deref().and_then(|v| v.parse::<u64>().ok()).filter(|ms| *ms > 0);
         Duration::from_millis(ms.unwrap_or(DEFAULT_TIMEOUT_MS))
+    }
+
+    /// How long one request waits for an app that is not there. 0 is allowed:
+    /// no waiting.
+    fn wait(&self) -> Duration {
+        Duration::from_millis(self.wait_ms.as_deref().and_then(|v| v.parse::<u64>().ok()).unwrap_or(DEFAULT_WAIT_MS))
     }
 }
 
@@ -231,6 +256,58 @@ pub(crate) struct Context {
     pub env: Env,
     pub fetch: Box<dyn Fetch>,
     pub read: Box<dyn Fn(&Path) -> Result<String, String> + Send + Sync>,
+    /// Is something listening at this MCP URL? Asked by the watcher only; it
+    /// opens a connection and sends nothing, so no credential leaves.
+    pub alive: Box<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>,
+    pub link: Link,
+}
+
+/// What the bridge knows about the app from one request to the next.
+#[derive(Default)]
+pub(crate) struct Link {
+    /// A request waited for the app and it did not come. Until the watcher
+    /// sees the app, no other request waits: each is answered at once.
+    away: std::sync::atomic::AtomicBool,
+    /// The client has had its `initialize` answer, so it may be sent notices.
+    /// Set only after that answer was written out.
+    greeted: std::sync::atomic::AtomicBool,
+    /// An `initialize` answer is made and not yet written.
+    greeting: std::sync::atomic::AtomicBool,
+    /// The address of the app that last answered anything.
+    answered_at: std::sync::Mutex<Option<String>>,
+    /// The client holds a tool list the bridge made up (an empty one). This
+    /// is a fact about the client's list, not about the app: only a real
+    /// list or a sent notice clears it, never some other request that
+    /// happened to get through.
+    list_made_up: std::sync::atomic::AtomicBool,
+    /// The address of the app that gave the client the tool list it holds.
+    listed_at: std::sync::Mutex<Option<String>>,
+}
+
+impl Link {
+    /// An answer line was written to the client.
+    fn answer_written(&self) {
+        use std::sync::atomic::Ordering;
+        if self.greeting.swap(false, Ordering::SeqCst) {
+            self.greeted.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Why a request got no answer from the app.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// The app is not running: no manifest, or nothing listening where the
+    /// manifest says.
+    NotThere(String),
+    Other(String),
+}
+
+/// Opens a connection to the URL's host and port, and closes it.
+async fn listening(url: String) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(&url) else { return false };
+    let (Some(host), Some(port)) = (parsed.host_str().map(str::to_string), parsed.port_or_known_default()) else { return false };
+    matches!(tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((host.as_str(), port))).await, Ok(Ok(_)))
 }
 
 impl Context {
@@ -244,6 +321,8 @@ impl Context {
                 reqwest::Client::builder().no_proxy().build().expect("an HTTP client with no proxy"),
             )),
             read: Box::new(|path| std::fs::read_to_string(path).map_err(|error| error.to_string())),
+            alive: Box::new(|url| Box::pin(listening(url))),
+            link: Link::default(),
         }
     }
 }
@@ -341,21 +420,30 @@ fn rpc_error(id: Value, message: String) -> Value {
 }
 
 /// Forward one request and decode the answer, from JSON or from a finite
-/// event stream (the message whose id matches).
-pub(crate) async fn forward_rpc(request: &Value, ctx: &Context) -> Result<Value, String> {
+/// event stream (the message whose id matches). One try.
+async fn forward_once(request: &Value, ctx: &Context) -> Result<Value, Failure> {
     let token = ctx
         .env
         .token
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .ok_or("GARDEN_MCP_TOKEN must contain a named Mycl agent credential")?;
-    let url = resolve_mcp_url(&ctx.env, ctx.read.as_ref())?;
-    let body = serde_json::to_string(&with_agent_view(request)).map_err(|e| e.to_string())?;
-    let response = ctx.fetch.post(&url, token, body, ctx.env.timeout()).await?;
+        .ok_or_else(|| Failure::Other("GARDEN_MCP_TOKEN must contain a named Mycl agent credential".into()))?;
+    let url = resolve_mcp_url(&ctx.env, ctx.read.as_ref()).map_err(Failure::NotThere)?;
+    let body = serde_json::to_string(&with_agent_view(request)).map_err(|e| Failure::Other(e.to_string()))?;
+    let response = ctx.fetch.post(&url, token, body, ctx.env.timeout()).await.map_err(|error| {
+        if error.starts_with("could not connect") {
+            Failure::NotThere(format!("Mycl is not running (nothing answers at {url}): {error}"))
+        } else {
+            Failure::Other(error)
+        }
+    })?;
+    // Something answered: the app is there, whatever it said.
+    ctx.link.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    *ctx.link.answered_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(url);
     if !(200..300).contains(&response.status) {
         let detail = if response.body.is_empty() { String::new() } else { format!(": {}", response.body) };
-        return Err(format!("Mycl MCP returned HTTP {}{detail}", response.status));
+        return Err(Failure::Other(format!("Mycl MCP returned HTTP {}{detail}", response.status)));
     }
     let is_stream = response.content_type.as_deref().is_some_and(|ct| ct.contains("text/event-stream"));
     if is_stream {
@@ -366,14 +454,107 @@ pub(crate) async fn forward_rpc(request: &Value, ctx: &Context) -> Result<Value,
             if data.is_empty() || data == "[DONE]" {
                 continue;
             }
-            let message: Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
+            let message: Value = serde_json::from_str(data).map_err(|e| Failure::Other(e.to_string()))?;
             if message.get("id") == Some(&wanted) {
                 return Ok(message);
             }
         }
-        return Err("Mycl MCP event stream ended without a matching response".into());
+        return Err(Failure::Other("Mycl MCP event stream ended without a matching response".into()));
     }
-    serde_json::from_str(&response.body).map_err(|e| e.to_string())
+    serde_json::from_str(&response.body).map_err(|e| Failure::Other(e.to_string()))
+}
+
+/// Forward one request. When the app is not there, look again every half
+/// second (the address is read fresh each time, so an app that restarts on a
+/// new port is found) until the wait is over. Once one request has waited in
+/// vain, the others do not wait: they fail at once until the app is seen.
+pub(crate) async fn forward_waiting(request: &Value, ctx: &Context) -> Result<Value, Failure> {
+    use std::sync::atomic::Ordering;
+    let until = tokio::time::Instant::now() + ctx.env.wait();
+    loop {
+        match forward_once(request, ctx).await {
+            Err(Failure::NotThere(error)) => {
+                if ctx.link.away.load(Ordering::SeqCst) || tokio::time::Instant::now() >= until {
+                    ctx.link.away.store(true, Ordering::SeqCst);
+                    return Err(Failure::NotThere(error));
+                }
+                tokio::time::sleep(WAIT_STEP).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+pub(crate) async fn forward_rpc(request: &Value, ctx: &Context) -> Result<Value, String> {
+    forward_waiting(request, ctx).await.map_err(|failure| match failure {
+        Failure::NotThere(error) | Failure::Other(error) => error,
+    })
+}
+
+/// The bridge can tell the client that the tool list changed, so every
+/// `initialize` answer says so, the app's own and the one made here.
+fn with_list_changed(request: &Value, mut response: Value) -> Value {
+    if request.get("method").and_then(Value::as_str) == Some("initialize") {
+        if let Some(result) = response.get_mut("result").filter(|result| result.is_object()) {
+            if !result["capabilities"].is_object() {
+                result["capabilities"] = json!({});
+            }
+            if !result["capabilities"]["tools"].is_object() {
+                result["capabilities"]["tools"] = json!({});
+            }
+            result["capabilities"]["tools"]["listChanged"] = json!(true);
+        }
+    }
+    response
+}
+
+/// The answer to a handshake request when the app is not running, or None
+/// for a request only the app can answer.
+fn answer_without_the_app(request: &Value, id: &Value) -> Option<Value> {
+    let result = match request.get("method").and_then(Value::as_str)? {
+        "initialize" => json!({
+            // The client's version when it is one this bridge knows, else the app's own.
+            "protocolVersion": request["params"]["protocolVersion"]
+                .as_str()
+                .filter(|version| ["2024-11-05", "2025-03-26", "2025-06-18"].contains(version))
+                .unwrap_or("2025-03-26"),
+            "serverInfo": { "name": crate::mcp_welcome::MCP_SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": { "tools": { "listChanged": true } },
+            "instructions": "Mycl is a local knowledge graph that people and agents write in together. The Mycl app was not running when this session started, so no tools are listed yet. When the app is opened its tools appear by themselves. If you need the graph and have no Mycl tools, ask the person to open Mycl.",
+        }),
+        "tools/list" => json!({ "tools": [] }),
+        "ping" => json!({}),
+        _ => return None,
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// One look for the app, by the watcher: the notice to send the client when
+/// the tool list it holds should be fetched again. That is when the app is
+/// listening and the client's list is one the bridge made up, or came from
+/// an app at another address (the app was restarted, perhaps as a newer
+/// build). Whether other requests got through in the meantime does not
+/// matter. Also lets requests wait for the app again once it has been seen.
+pub(crate) async fn look_for_the_app(ctx: &Context) -> Option<Value> {
+    use std::sync::atomic::Ordering;
+    let url = resolve_mcp_url(&ctx.env, ctx.read.as_ref()).ok()?;
+    let made_up = ctx.link.list_made_up.load(Ordering::SeqCst);
+    let listed_at = ctx.link.listed_at.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let list_is_old = made_up || listed_at.as_deref().is_some_and(|listed| listed != url);
+    if !list_is_old && !ctx.link.away.load(Ordering::SeqCst) {
+        return None;
+    }
+    if !(ctx.alive)(url.clone()).await {
+        return None;
+    }
+    ctx.link.away.store(false, Ordering::SeqCst);
+    if !list_is_old || !ctx.link.greeted.load(Ordering::SeqCst) {
+        // Nothing to tell, or nobody to tell yet: the next look tells.
+        return None;
+    }
+    ctx.link.list_made_up.store(false, Ordering::SeqCst);
+    *ctx.link.listed_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(url);
+    Some(json!({ "jsonrpc": "2.0", "method": LIST_CHANGED }))
 }
 
 /// One request: notifications (no id) are consumed here, since Garden's
@@ -387,10 +568,34 @@ async fn handle_request(request: &Value, ctx: &Context) -> Option<Value> {
     if id.is_null() {
         return None;
     }
-    Some(match forward_rpc(request, ctx).await {
-        Ok(response) => without_structured_content(request, response, &ctx.env),
-        Err(error) => rpc_error(id, error),
-    })
+    use std::sync::atomic::Ordering;
+    let method = map.get("method").and_then(Value::as_str);
+    let answer = match forward_waiting(request, ctx).await {
+        Ok(response) => {
+            if method == Some("tools/list") && response.get("result").is_some() {
+                // The client now holds this app's list.
+                let from = ctx.link.answered_at.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                *ctx.link.listed_at.lock().unwrap_or_else(|p| p.into_inner()) = from;
+                ctx.link.list_made_up.store(false, Ordering::SeqCst);
+            }
+            without_structured_content(request, with_list_changed(request, response), &ctx.env)
+        }
+        Err(Failure::NotThere(error)) => match answer_without_the_app(request, &id) {
+            Some(answer) => {
+                if method == Some("tools/list") {
+                    ctx.link.list_made_up.store(true, Ordering::SeqCst);
+                }
+                answer
+            }
+            None => rpc_error(id, format!("{error}. Open Mycl and call again: this connection finds the app by itself.")),
+        },
+        Err(Failure::Other(error)) => rpc_error(id, error),
+    };
+    if method == Some("initialize") && answer.get("result").is_some() {
+        // Greeted once this answer is written: a notice must not reach the client before it.
+        ctx.link.greeting.store(true, Ordering::SeqCst);
+    }
+    Some(answer)
 }
 
 /// One stdin line: a request or a batch. Batch items are forwarded one at a
@@ -425,13 +630,39 @@ pub(crate) async fn serve<R>(reader: R, ctx: Context) -> Result<(), String>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
+    serve_to(reader, tokio::io::stdout(), ctx).await
+}
+
+/// `serve`, writing to any sink (stdout in the bridge; a pipe in a test).
+pub(crate) async fn serve_to<R, W>(reader: R, writer: W, ctx: Context) -> Result<(), String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use tokio::io::AsyncBufReadExt;
     use tokio::io::AsyncWriteExt;
     let ctx = std::sync::Arc::new(ctx);
-    let out = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let out = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
     // Bounded: a burst of calls must not exhaust the file-descriptor limit
     // (macOS launchd's default is 256).
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+    // The watcher: tells the client to fetch the tools again when the app
+    // appears, or comes back at a new address.
+    let watcher = {
+        let (ctx, out) = (ctx.clone(), out.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(WATCH_STEP).await;
+                if let Some(notice) = look_for_the_app(&ctx).await {
+                    let mut text = notice.to_string();
+                    text.push('\n');
+                    let mut out = out.lock().await;
+                    let _ = out.write_all(text.as_bytes()).await;
+                    let _ = out.flush().await;
+                }
+            }
+        })
+    };
     let mut reader = reader;
     let mut in_flight = tokio::task::JoinSet::new();
     let mut buf = Vec::new();
@@ -457,6 +688,7 @@ where
                     eprintln!("mycl --mcp-stdio: {error}");
                 }
                 let _ = out.flush().await;
+                ctx.link.answer_written();
             }
         });
     };
@@ -467,6 +699,7 @@ where
             eprintln!("mycl --mcp-stdio: {error}");
         }
     }
+    watcher.abort();
     match read_error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -509,6 +742,8 @@ mod tests {
             env,
             fetch: Box::new(MockFetch { seen: seen.clone(), answer: Box::new(answer) }),
             read: Box::new(|_| Ok(json!({ "mcpUrl": "http://127.0.0.1:4123/mcp", "token": "owner-secret" }).to_string())),
+            alive: Box::new(|_| Box::pin(async { true })),
+            link: Link::default(),
         };
         (ctx, seen)
     }
@@ -646,6 +881,230 @@ mod tests {
         assert_eq!(bad["id"], Value::Null);
     }
 
+    /// An app that is away until the test says it is there (or for the first
+    /// `away_for` tries), at an address the test can change.
+    struct Away {
+        tries: Arc<Mutex<usize>>,
+        away_for: usize,
+        there: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Fetch for Away {
+        fn post(&self, _url: &str, _token: &str, body: String, _timeout: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FetchResponse, String>> + Send + '_>> {
+            let mut tries = self.tries.lock().unwrap();
+            *tries += 1;
+            let there = *tries > self.away_for || self.there.load(std::sync::atomic::Ordering::SeqCst);
+            let request: Value = serde_json::from_str(&body).unwrap();
+            Box::pin(async move {
+                if !there {
+                    return Err("could not connect: error sending request: Connection refused".to_string());
+                }
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({ "protocolVersion": "2025-03-26", "capabilities": { "tools": {} }, "instructions": "from the app" }),
+                    Some("tools/list") => json!({ "tools": [{ "name": "recall", "inputSchema": {} }] }),
+                    _ => json!({ "content": [{ "type": "text", "text": "ok" }] }),
+                };
+                Ok(json_response(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })))
+            })
+        }
+    }
+
+    struct World {
+        ctx: Context,
+        tries: Arc<Mutex<usize>>,
+        url: Arc<Mutex<String>>,
+        there: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn away_ctx(away_for: usize, alive: bool) -> World {
+        let tries = Arc::new(Mutex::new(0));
+        let url = Arc::new(Mutex::new("http://127.0.0.1:4123/mcp".to_string()));
+        let there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (read_url, is_there) = (url.clone(), there.clone());
+        let ctx = Context {
+            env: named_env(),
+            fetch: Box::new(Away { tries: tries.clone(), away_for, there: there.clone() }),
+            read: Box::new(move |_| Ok(json!({ "mcpUrl": *read_url.lock().unwrap() }).to_string())),
+            alive: Box::new(move |_| {
+                let up = alive || is_there.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { up })
+            }),
+            link: Link::default(),
+        };
+        World { ctx, tries, url, there }
+    }
+
+    /// One request, answered and written to the client.
+    async fn ask(ctx: &Context, id: u64, method: &str) -> Value {
+        let answer = handle_line(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": { "protocolVersion": "2025-06-18" } }).to_string(), ctx).await.unwrap();
+        ctx.link.answer_written();
+        answer
+    }
+
+    fn notice() -> Option<Value> {
+        Some(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_for_an_app_that_is_starting() {
+        let World { ctx, tries, .. } = away_ctx(5, true);
+        let welcome = ask(&ctx, 1, "initialize").await;
+        assert_eq!(welcome["result"]["instructions"], "from the app", "{welcome}");
+        assert_eq!(welcome["result"]["capabilities"]["tools"]["listChanged"], true, "the bridge can send the notice, so it says so");
+        assert_eq!(*tries.lock().unwrap(), 6);
+        assert_eq!(ask(&ctx, 2, "tools/list").await["result"]["tools"][0]["name"], "recall");
+        assert_eq!(look_for_the_app(&ctx).await, None, "nothing changed, so no notice");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_never_fails_because_the_app_is_not_running() {
+        let World { ctx, tries, .. } = away_ctx(usize::MAX, false);
+        assert_eq!(look_for_the_app(&ctx).await, None, "no notice before the client was greeted");
+        let started = tokio::time::Instant::now();
+        let welcome = ask(&ctx, 1, "initialize").await;
+        assert!(welcome.get("error").is_none(), "{welcome}");
+        assert_eq!(welcome["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(welcome["result"]["capabilities"]["tools"]["listChanged"], true);
+        assert!(welcome["result"]["instructions"].as_str().unwrap().contains("was not running"));
+        assert!(started.elapsed() >= Duration::from_secs(20) && started.elapsed() < Duration::from_secs(22), "it waited once: {:?}", started.elapsed());
+        // The wait is not paid again by the requests behind it.
+        let (before, at) = (*tries.lock().unwrap(), tokio::time::Instant::now());
+        assert_eq!(ask(&ctx, 2, "tools/list").await["result"], json!({ "tools": [] }));
+        let call = ask(&ctx, 3, "tools/call").await;
+        assert!(call["error"]["message"].as_str().unwrap().contains("Mycl is not running") && call["error"]["message"].as_str().unwrap().contains("Open Mycl"), "{call}");
+        assert_eq!((*tries.lock().unwrap() - before, at.elapsed()), (2, Duration::ZERO));
+        assert_eq!(look_for_the_app(&ctx).await, None, "still away");
+        // A version this bridge does not know is not echoed back.
+        let odd = handle_line(&json!({ "jsonrpc": "2.0", "id": 4, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } }).to_string(), &ctx).await.unwrap();
+        assert_eq!(odd["result"]["protocolVersion"], "2025-03-26");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_client_is_told_to_fetch_the_tools_even_when_another_request_got_through_first() {
+        let World { ctx, there, .. } = away_ctx(usize::MAX, false);
+        assert!(ask(&ctx, 1, "initialize").await["result"]["instructions"].as_str().unwrap().contains("was not running"));
+        assert_eq!(ask(&ctx, 2, "tools/list").await["result"], json!({ "tools": [] }));
+        // The plain case: the app starts and the watcher sees it.
+        there.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(look_for_the_app(&ctx).await, notice());
+        // The other case: the app starts, and a ping reaches it before the watcher looks.
+        let World { ctx, there, .. } = away_ctx(usize::MAX, false);
+        ask(&ctx, 1, "initialize").await;
+        ask(&ctx, 2, "tools/list").await;
+        there.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(&ctx, 3, "ping").await["result"]["content"][0]["text"], "ok", "the ping was answered by the app");
+        assert_eq!(look_for_the_app(&ctx).await, notice(), "the client still holds the empty list, so it is told");
+        assert_eq!(look_for_the_app(&ctx).await, None, "told once");
+        assert_eq!(ask(&ctx, 4, "tools/list").await["result"]["tools"][0]["name"], "recall");
+        assert_eq!(look_for_the_app(&ctx).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_is_never_sent_before_the_handshake_answer_is_written() {
+        let World { ctx, there, .. } = away_ctx(usize::MAX, false);
+        let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string();
+        handle_line(&line, &ctx).await.unwrap();
+        handle_line(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(), &ctx).await.unwrap();
+        there.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(look_for_the_app(&ctx).await, None, "the answer is made but not written");
+        ctx.link.answer_written();
+        assert_eq!(look_for_the_app(&ctx).await, notice(), "and the notice was kept for after it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_client_is_told_when_the_app_comes_back_at_a_new_address() {
+        let World { ctx, url, .. } = away_ctx(0, true);
+        ask(&ctx, 1, "initialize").await;
+        *url.lock().unwrap() = "http://127.0.0.1:5001/mcp".to_string();
+        assert_eq!(look_for_the_app(&ctx).await, None, "the client holds no list yet, so there is nothing to fetch again");
+        ask(&ctx, 2, "tools/list").await;
+        assert_eq!(look_for_the_app(&ctx).await, None);
+        // The app restarts on a new port, and a call reaches the new app before the watcher looks.
+        *url.lock().unwrap() = "http://127.0.0.1:5999/mcp".to_string();
+        ask(&ctx, 3, "tools/call").await;
+        assert_eq!(look_for_the_app(&ctx).await, notice());
+        assert_eq!(look_for_the_app(&ctx).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_app_that_is_not_there_is_asked_again() {
+        struct Fails(Arc<Mutex<usize>>, &'static str);
+        impl Fetch for Fails {
+            fn post(&self, _url: &str, _token: &str, _body: String, _timeout: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FetchResponse, String>> + Send + '_>> {
+                *self.0.lock().unwrap() += 1;
+                let (text, status) = (self.1, self.1.parse::<u16>().ok());
+                Box::pin(async move {
+                    match status {
+                        Some(status) => Ok(FetchResponse { status, content_type: None, body: "no".into() }),
+                        None => Err(text.to_string()),
+                    }
+                })
+            }
+        }
+        // A request that may have reached the app is sent once, whatever went wrong after.
+        for failure in ["timed out: operation timed out", "request failed: connection reset by peer", "500", "401"] {
+            let tries = Arc::new(Mutex::new(0));
+            let World { mut ctx, .. } = away_ctx(0, true);
+            ctx.fetch = Box::new(Fails(tries.clone(), failure));
+            let started = tokio::time::Instant::now();
+            let answer = ask(&ctx, 1, "tools/call").await;
+            assert!(answer["error"]["message"].is_string(), "{failure}: {answer}");
+            assert_eq!((*tries.lock().unwrap(), started.elapsed()), (1, Duration::ZERO), "{failure}");
+        }
+    }
+
+    /// The whole bridge with nothing replaced: real pipes, the real HTTP
+    /// client, a real manifest file and a real listener that starts late.
+    #[tokio::test]
+    async fn a_session_that_starts_before_the_app_gets_its_tools_when_the_app_starts() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("mycl-bridge-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("loopback.json");
+        // What a computer restart leaves behind: the old manifest, naming a port nothing listens on.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(&manifest, json!({ "mcpUrl": format!("http://127.0.0.1:{dead}/mcp"), "token": "owner-secret" }).to_string()).unwrap();
+
+        let mut real = Context::from_process();
+        real.env = Env { token: Some("named-agent-token".into()), manifest: Some(manifest.display().to_string()), wait_ms: Some("700".into()), ..Default::default() };
+        let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+        let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+        let bridge = tokio::spawn(serve_to(tokio::io::BufReader::new(from_client), to_client, real));
+        let mut answers = tokio::io::BufReader::new(from_bridge).lines();
+        async fn read(answers: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(15), answers.next_line()).await.expect("an answer in time").unwrap().unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        }
+
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n").await.unwrap();
+        let welcome = read(&mut answers).await;
+        assert!(welcome.get("error").is_none() && welcome["result"]["capabilities"]["tools"]["listChanged"] == true, "{welcome}");
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
+        assert_eq!(read(&mut answers).await, json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } }));
+
+        // The app starts: it listens on a new port and writes its manifest.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|headers: axum::http::HeaderMap, axum::Json(request): axum::Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer named-agent-token");
+                axum::Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "tools": [{ "name": "recall", "inputSchema": {} }] } }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        std::fs::write(&manifest, json!({ "mcpUrl": format!("http://127.0.0.1:{port}/mcp"), "token": "owner-secret" }).to_string()).unwrap();
+
+        assert_eq!(read(&mut answers).await, json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n").await.unwrap();
+        assert_eq!(read(&mut answers).await["result"]["tools"][0]["name"], "recall");
+
+        drop(to_bridge);
+        bridge.await.unwrap().unwrap();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn an_http_failure_becomes_an_error_with_the_body() {
         let (ctx, _) = ctx(named_env(), |_| FetchResponse { status: 401, content_type: None, body: "unauthorized".into() });
@@ -692,6 +1151,8 @@ mod tests {
             env: named_env(),
             fetch: Box::new(Slow(gate)),
             read: Box::new(|_| Ok(json!({ "mcpUrl": "http://127.0.0.1:4123/mcp" }).to_string())),
+            alive: Box::new(|_| Box::pin(async { true })),
+            link: Link::default(),
         };
         let ctx = Arc::new(ctx);
         let order = Arc::new(Mutex::new(Vec::new()));

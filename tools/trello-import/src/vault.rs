@@ -292,13 +292,28 @@ fn write_bounded(input: impl Read, dest: &Path, budget: usize) -> io::Result<Sou
         &stage.path().join("Trello import report.md"),
         human.as_bytes(),
     )?;
+    #[cfg(unix)]
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         stage.path(),
         rustix::fs::CWD,
         dest,
         rustix::fs::RenameFlags::NOREPLACE,
-    )?;
+    )
+    .map_err(std::io::Error::from)?;
+    // Off Unix there is no rename that refuses to replace: on current
+    // Windows `std::fs::rename` replaces an empty directory, as on Unix. So
+    // the move is refused there until one exists (collection imports are
+    // refused on Windows anyway).
+    #[cfg(not(unix))]
+    {
+        let _ = dest;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "writing an import folder is not yet supported on this platform",
+        )
+        .into());
+    }
     let card_iter = || b.lists.iter().flat_map(|list| &list.cards);
     Ok(SourceCounts {
         lists: b.lists.len(),

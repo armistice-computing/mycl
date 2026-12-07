@@ -249,6 +249,11 @@ impl TerminalManager {
         if !self.enabled() {
             return Err("terminal is disabled".to_string());
         }
+        // The shell, its home and closing it (process groups) are Unix only
+        // so far; say so rather than fail on a missing HOME or /bin/bash.
+        if cfg!(not(unix)) {
+            return Err("the terminal isn't available on Windows yet".to_string());
+        }
         let size = pty_size(cols, rows)?;
         let existing = {
             let inner = lock(&self.inner);
@@ -331,10 +336,12 @@ impl TerminalManager {
             .spawn_command(command)
             .map_err(|error| format!("spawn terminal shell: {error}"))?;
         drop(pty.slave);
-        let process_group = pty
-            .master
-            .process_group_leader()
-            .map(|pid| pid as u32)
+        // A process group leader is a Unix idea; portable-pty offers it only there.
+        #[cfg(unix)]
+        let leader = pty.master.process_group_leader().map(|pid| pid as u32);
+        #[cfg(not(unix))]
+        let leader: Option<u32> = None;
+        let process_group = leader
             .or_else(|| child.process_id())
             .ok_or_else(|| "terminal shell has no process id".to_string())?;
         let reader = pty
