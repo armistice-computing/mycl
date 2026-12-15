@@ -93,7 +93,15 @@ pub(super) fn hosted_wires_for_document(
     graph_id: &str,
     document_id: &str,
     direction: &str,
+    memory_read: bool,
 ) -> Result<serde_json::Value, String> {
+    let queue_id = if memory_read {
+        None
+    } else {
+        Some(crate::geist_memory_queue::queue_document_id(&existing_graph_dir(
+            &app, graph_id,
+        )?)?)
+    };
     let local = mcp_local_get_wires(
         app,
         &serde_json::json!({
@@ -109,7 +117,20 @@ pub(super) fn hosted_wires_for_document(
             .map(|wires| {
                 wires
                     .iter()
-                    .map(|wire| hosted_wire_summary_from_local(wire, document_id, direction))
+                    .map(|wire| {
+                        let mut summary =
+                            hosted_wire_summary_from_local(wire, document_id, direction);
+                        if queue_id.as_deref() == Some(document_id) {
+                            summary.as_object_mut().unwrap().remove("local_snippet");
+                        }
+                        if queue_id.is_some()
+                            && json_string(summary.get("other_document_id")).as_deref()
+                                == queue_id.as_deref()
+                        {
+                            summary.as_object_mut().unwrap().remove("other_snippet");
+                        }
+                        summary
+                    })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default(),
@@ -142,9 +163,10 @@ pub(super) fn hosted_wire_bundle(
     app: AppHandle,
     graph_id: &str,
     document_id: &str,
+    memory_read: bool,
 ) -> Result<serde_json::Value, String> {
-    let outgoing = hosted_wires_for_document(app.clone(), graph_id, document_id, "outgoing")?;
-    let incoming = hosted_wires_for_document(app.clone(), graph_id, document_id, "incoming")?;
+    let outgoing = hosted_wires_for_document(app.clone(), graph_id, document_id, "outgoing", memory_read)?;
+    let incoming = hosted_wires_for_document(app.clone(), graph_id, document_id, "incoming", memory_read)?;
     let wired_block_ids = hosted_wired_blocks(&app, graph_id, document_id)?;
     Ok(serde_json::json!({
         "outgoing_wires": outgoing.as_array().cloned().unwrap_or_default(),

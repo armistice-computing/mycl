@@ -63,6 +63,11 @@ fn memory_store_path(graph_dir: &Path) -> PathBuf {
     memory_store_dir(graph_dir).join(MEMORY_STORE_FILE)
 }
 
+/// The one file the memory store lives in, for readers that cache it.
+pub(crate) fn memory_store_file(graph_dir: &Path) -> PathBuf {
+    memory_store_path(graph_dir)
+}
+
 fn memory_archive_dir(graph_dir: &Path) -> PathBuf {
     memory_store_dir(graph_dir).join("archives")
 }

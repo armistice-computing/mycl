@@ -201,6 +201,66 @@
       }
     },
     {
+      "name": "window_memory_queue",
+      "description": "Read or move the generated Memory Queue's bounded two-chunk window. Actions: current, older, newer, oldest, or target (with number).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "graphId": {
+            "type": "string"
+          },
+          "graph_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": ["current", "older", "newer", "oldest", "target"],
+            "default": "current"
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Memory number to include when action is target."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "window_song_archive",
+      "description": "Read or move the generated Songs Archive's bounded two-chunk window. Actions: current, older, newer, oldest, or target (with blockId).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "graphId": { "type": "string" },
+          "graph_id": { "type": "string" },
+          "observer": { "type": "string" },
+          "action": {
+            "type": "string",
+            "enum": ["current", "older", "newer", "oldest", "target"],
+            "default": "current"
+          },
+          "blockId": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "search_song_archive",
+      "description": "Search every archived Song line, independently of the currently rendered archive window.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "graphId": { "type": "string" },
+          "graph_id": { "type": "string" },
+          "observer": { "type": "string" },
+          "query": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "diary",
       "description": "Write one Diary entry at the close of a session: dated, first person, past tense, at most four sentences, for whoever continues the work.",
       "inputSchema": {

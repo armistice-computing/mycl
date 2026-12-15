@@ -1080,6 +1080,7 @@ const XML_NODE_TAGS: &[(&str, &str)] = &[
     ("hardbreak", "hardBreak"),
     ("footnote", "footnote"),
     ("wikilink", "wikilink"),
+    ("tagchip", "tagChip"),
     ("table", "table"),
     ("tablerow", "tableRow"),
     ("tableheader", "tableHeader"),
@@ -1087,7 +1088,8 @@ const XML_NODE_TAGS: &[(&str, &str)] = &[
     ("queryblock", "queryBlock"),
 ];
 
-const XML_INLINE_ATOM_TYPES: &[&str] = &["footnote", "wikilink", "mathInline", "hardBreak"];
+const XML_INLINE_ATOM_TYPES: &[&str] =
+    &["footnote", "wikilink", "tagChip", "mathInline", "hardBreak"];
 const XML_LEAF_BLOCK_TYPES: &[&str] = &["horizontalRule", "image", "mathBlock", "queryBlock"];
 const KNOWN_TIPTAP_NODE_TYPES: &[&str] = &[
     "doc",
@@ -1268,6 +1270,9 @@ fn normalize_xml_attr_name(name: &str) -> String {
         "targetartifactid" => "targetArtifactId".into(),
         "filepath" => "filePath".into(),
         "blockpreview" => "blockPreview".into(),
+        // Tag chips: the editor's attr names, and the data- forms it renders.
+        "tagid" | "data-tag-id" => "tagId".into(),
+        "doneat" | "data-done-at" => "doneAt".into(),
         _ => name.to_string(),
     }
 }
@@ -1598,6 +1603,10 @@ fn tiptap_node_text(node: &Value) -> String {
         "hardBreak" => "\n".to_string(),
         "footnote" => attr_string(node, &["content", "data-footnote-content"]),
         "wikilink" => attr_string(node, &["label", "blockPreview"]),
+        "tagChip" => {
+            let attr = |key: &str| node.get("attrs").and_then(|a| a.get(key)).and_then(Value::as_str);
+            super::tag_chips::tag_chip_text(attr("name"), attr("tagId"), attr("date"))
+        }
         "mathInline" | "mathBlock" => attr_string(node, &["src"]),
         "image" => attr_string(node, &["alt", "src"]),
         _ => node

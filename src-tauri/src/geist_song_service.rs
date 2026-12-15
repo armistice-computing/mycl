@@ -193,7 +193,11 @@ pub(super) fn mcp_local_sing(
         _ => unreachable!(),
     }
 
-    let mut warnings = persist_song_store(&app, &graph_dir, &store)?;
+    let mut warnings = if result.contains_key("ejected") {
+        crate::geist_song_store::persist_song_store_latest_archive(&app, &graph_dir, &store)?
+    } else {
+        persist_song_store(&app, &graph_dir, &store)?
+    };
     if let Err(error) = touch_graph_updated_at(&graph_dir) { warnings.push(error.to_string()); }
     if let Err(error) = touch_profile_updated_at(&app) { warnings.push(error); }
     result.insert("projection_warnings".into(), serde_json::json!(warnings));

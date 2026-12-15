@@ -232,9 +232,152 @@ pub(crate) async fn clear_the_past(app: &AppHandle, graph_id: &str, spec: &FindS
 /// The steps of a redaction in the live graph that come after the replace
 /// itself. `memories` is what `replace_in_memories` already reported about
 /// anchor titles, passed through for the one report.
-pub(crate) async fn reach(app: &AppHandle, graph_id: &str, spec: &FindSpec, any_case: &FindSpec, replacement: &str) -> Value {
+/// How the redaction was asked, for the tag ops, which rebuild the search
+/// themselves (always ignoring case: tag names are lowercase).
+pub(crate) struct TagFind<'a> {
+    pub(crate) find: &'a str,
+    pub(crate) regex: bool,
+    pub(crate) whole_word: bool,
+}
+
+/// The documents whose tag names hold a match: a chip's name, or a name in
+/// a block's data-tags or data-tag-expirations, read from the RDF projection
+/// (chips have always been projected, even before their text was).
+fn documents_with_tag_names(app: &AppHandle, graph_id: &str, specs: &[FindSpec]) -> Result<Vec<String>, String> {
+    let graph_dir = existing_graph_dir(app, graph_id)?;
+    let ns = crate::runtime_config::MDOC_NS;
+    let prefix = format!("{}:projection:document:", crate::rdf::graph_subject(graph_id));
+    let query = format!(
+        "SELECT DISTINCT ?g ?v WHERE {{ GRAPH ?g {{ \
+         {{ ?c a <{ns}TagChip> ; <{ns}name> ?v }} UNION {{ ?b <{ns}data-tags> ?v }} UNION {{ ?b <{ns}data-tag-expirations> ?v }} }} \
+         FILTER(STRSTARTS(STR(?g), {prefix})) }}",
+        prefix = oxigraph::model::Literal::new_simple_literal(&prefix),
+    );
+    let store = crate::rdf_store_service::open_graph_store(&graph_dir)?;
+    let results = oxigraph::sparql::SparqlEvaluator::new()
+        .parse_query(&query)
+        .map_err(|error| format!("parse tag-name query: {error}"))?
+        .on_store(&store)
+        .execute()
+        .map_err(|error| format!("run tag-name query: {error}"))?;
+    let oxigraph::sparql::QueryResults::Solutions(solutions) = results else {
+        return Err("tag-name query returned no solutions".into());
+    };
+    let mut documents = std::collections::BTreeSet::new();
+    for solution in solutions {
+        let solution = solution.map_err(|error| format!("read tag-name query: {error}"))?;
+        let (Some(oxigraph::model::Term::NamedNode(graph)), Some(oxigraph::model::Term::Literal(value))) =
+            (solution.get("g"), solution.get("v"))
+        else {
+            continue;
+        };
+        if specs.iter().any(|spec| spec.is_match(value.value())) {
+            if let Some(document_id) = graph.as_str().strip_prefix(prefix.as_str()) {
+                documents.insert(document_id.to_string());
+            }
+        }
+    }
+    Ok(documents.into_iter().collect())
+}
+
+/// Tags (Eschaton's ruling, 12/07): the word is replaced inside each tag
+/// name and the result made a valid tag again; a tag page keeps its id, so
+/// every chip still points to it; the page, the name map and every chip
+/// take the same new name; a new name that collides stays a separate page.
+async fn redact_tags(
+    app: &AppHandle,
+    graph_id: &str,
+    tag_find: &TagFind<'_>,
+    replacement: &str,
+    warnings: &mut Vec<String>,
+) -> (Value, Vec<String>) {
+    let payload = json!({
+        "find": tag_find.find,
+        "regex": tag_find.regex,
+        "wholeWord": tag_find.whole_word,
+        "replacement": replacement,
+    });
+    let mut changed_documents = Vec::new();
+    let pages = match enqueue_crdt_operation(
+        app.clone(),
+        EnqueueCrdtOperationInput {
+            kind: "workspace.redactTagPages".to_string(),
+            graph_id: graph_id.to_string(),
+            document_id: None,
+            payload: payload.clone(),
+        },
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            warnings.push(format!("tag pages were not renamed: {error}"));
+            Value::Null
+        }
+    };
+    for page in pages["renamed"].as_array().cloned().unwrap_or_default() {
+        if let Some(id) = page["documentId"].as_str() {
+            changed_documents.push(id.to_string());
+        }
+    }
+    if pages["keptFixedPages"].as_array().is_some_and(|kept| !kept.is_empty()) {
+        warnings.push("the todo and Done pages keep their titles, so a redaction of \"todo\" or \"done\" leaves those words in them".to_string());
+    }
+    let specs = match crate::crdt_engine::tag_chips::tag_name_specs(tag_find.find, tag_find.regex, tag_find.whole_word) {
+        Ok(specs) => specs,
+        Err(error) => {
+            warnings.push(format!("tag names inside documents were not changed: {error}"));
+            return (json!({ "pagesRenamed": pages["renamed"].clone(), "tagNamesChanged": 0 }), changed_documents);
+        }
+    };
+    let documents = match documents_with_tag_names(app, graph_id, &specs) {
+        Ok(documents) => documents,
+        Err(error) => {
+            warnings.push(format!("tag names inside documents were not changed: {error}"));
+            Vec::new()
+        }
+    };
+    let mut chips_changed = 0u64;
+    for document_id in documents {
+        let outcome = enqueue_crdt_operation(
+            app.clone(),
+            EnqueueCrdtOperationInput {
+                kind: "block.redactTagNames".to_string(),
+                graph_id: graph_id.to_string(),
+                document_id: Some(document_id.clone()),
+                payload: payload.clone(),
+            },
+        )
+        .await;
+        match outcome {
+            Ok(value) => {
+                let changed = value["changed"].as_u64().unwrap_or(0);
+                if changed > 0 {
+                    chips_changed += changed;
+                    changed_documents.push(document_id);
+                }
+            }
+            Err(error) => warnings.push(format!("the tag names in {document_id} were not changed: {error}")),
+        }
+    }
+    let report = json!({
+        "pagesRenamed": pages["renamed"].clone(),
+        "tagNamesChanged": chips_changed,
+    });
+    (report, changed_documents)
+}
+
+pub(crate) async fn reach(
+    app: &AppHandle,
+    graph_id: &str,
+    spec: &FindSpec,
+    any_case: &FindSpec,
+    tag_find: &TagFind<'_>,
+    replacement: &str,
+) -> Value {
     let mut warnings: Vec<String> = Vec::new();
     let folders = rename_folders(app, graph_id, spec, replacement, &mut warnings).await;
+    let (tags_report, tag_documents) = redact_tags(app, graph_id, tag_find, replacement, &mut warnings).await;
 
     let tags = {
         let (app, graph_id, any_case, replacement) = (app.clone(), graph_id.to_string(), any_case.clone(), replacement.to_string());
@@ -267,6 +410,8 @@ pub(crate) async fn reach(app: &AppHandle, graph_id: &str, spec: &FindSpec, any_
 
     json!({
         "foldersRenamed": folders,
+        "tagPages": tags_report,
+        "tagDocumentIds": tag_documents,
         "tagsChanged": tags_changed,
         "importantPageRebuilt": page_rebuilt,
         "warnings": warnings,

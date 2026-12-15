@@ -502,6 +502,15 @@
       "routes": [
         "GET /health"
       ]
+    },
+    {
+      "name": "tag index envelope",
+      "kind": "object",
+      "requiredKeys": ["blocks", "graphId", "tagId", "today", "total"],
+      "routes": [
+        "GET /tags/{graph_id}/todos",
+        "GET /tags/{graph_id}/pages/{tag_id}/blocks"
+      ]
     }
   ]
 }

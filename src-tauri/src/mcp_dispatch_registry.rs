@@ -161,6 +161,30 @@ fn tramp_recall<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'
     Box::pin(async move { mcp_local_recall_memories_for(app, args, actor).map_err(AppError::internal) })
 }
 
+fn tramp_window_memory_queue<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
+    let app = ctx.app.clone();
+    let args = args.clone();
+    Box::pin(async move { crate::app_runtime::async_runtime::spawn_blocking(move ||
+        crate::geist_memory_queue::window_memory_queue(app, &args)
+    ).await.map_err(|error| AppError::internal(error.to_string()))?.map_err(AppError::internal) })
+}
+
+fn tramp_window_song_archive<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
+    let app = ctx.app.clone();
+    let args = args.clone();
+    Box::pin(async move { crate::app_runtime::async_runtime::spawn_blocking(move ||
+        crate::geist_song_archive_window::window_song_archive(app, &args)
+    ).await.map_err(|error| AppError::internal(error.to_string()))?.map_err(AppError::internal) })
+}
+
+fn tramp_search_song_archive<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
+    let app = ctx.app.clone();
+    let args = args.clone();
+    Box::pin(async move { crate::app_runtime::async_runtime::spawn_blocking(move ||
+        crate::geist_song_archive_window::search_song_archive(app, &args)
+    ).await.map_err(|error| AppError::internal(error.to_string()))?.map_err(AppError::internal) })
+}
+
 fn tramp_diary<'a>(ctx: &'a McpCallCtx<'a>, args: &'a Value) -> McpHandlerFut<'a> {
     let app = ctx.app.clone();
     let args = args.clone();
@@ -743,6 +767,18 @@ const REGISTRY: &[McpToolEntry] = &[
     McpToolEntry {
         name: "recall",
         handler: tramp_recall,
+    },
+    McpToolEntry {
+        name: "window_memory_queue",
+        handler: tramp_window_memory_queue,
+    },
+    McpToolEntry {
+        name: "window_song_archive",
+        handler: tramp_window_song_archive,
+    },
+    McpToolEntry {
+        name: "search_song_archive",
+        handler: tramp_search_song_archive,
     },
     McpToolEntry {
         name: "diary",

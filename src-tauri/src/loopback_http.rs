@@ -99,6 +99,25 @@ pub(crate) fn require_loopback_scope(
     require_loopback_scopes(headers, state, &[required_scope])
 }
 
+pub(crate) fn require_loopback_memory_read_for_document(
+    headers: &HeaderMap,
+    state: &LoopbackState,
+    graph_id: &str,
+    document_id: &str,
+) -> Result<(), Response> {
+    let Ok(graph_dir) = crate::paths::existing_graph_dir(&state.app, graph_id) else {
+        return Ok(());
+    };
+    let queue_id = match crate::geist_memory_queue::queue_document_id(&graph_dir) {
+        Ok(id) => id,
+        Err(error) => return Err(loopback_error(StatusCode::INTERNAL_SERVER_ERROR, &error)),
+    };
+    if queue_id == document_id {
+        require_loopback_scope(headers, state, "memory.read")?;
+    }
+    Ok(())
+}
+
 /// Owner-only routes mint and revoke connector credentials. A scoped connector
 /// must never administer other connectors, even if an operator accidentally
 /// grants it one of the ordinary loopback management scopes.

@@ -8,7 +8,8 @@ use crate::{
     },
     loopback_document_inputs::DocumentExportQuery,
     loopback_http::{
-        loopback_error, loopback_original_file_error, loopback_result, require_loopback_scope,
+        loopback_error, loopback_original_file_error, loopback_result,
+        require_loopback_memory_read_for_document, require_loopback_scope,
     },
     loopback_state::LoopbackState,
     original_file_service::{
@@ -43,6 +44,9 @@ pub(super) async fn loopback_hosted_read_document(
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.read") {
         return response;
     }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &document_id) {
+        return response;
+    }
     loopback_result(hosted_document_response(
         &state.app,
         &graph_id,
@@ -56,6 +60,9 @@ pub(super) async fn loopback_hosted_document_blocks(
     AxumPath((graph_id, document_id)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &document_id) {
         return response;
     }
     loopback_result(hosted_document_blocks_response(
@@ -72,6 +79,9 @@ pub(super) async fn loopback_hosted_export_document(
     Query(query): Query<DocumentExportQuery>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &document_id) {
         return response;
     }
     match hosted_document_export_response(
@@ -93,6 +103,9 @@ pub(super) async fn loopback_hosted_workspace_blob(
     AxumPath(graph_id): AxumPath<String>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "workspace.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_scope(&headers, &state, "memory.read") {
         return response;
     }
     // Keep the workspace bytes and graph-incarnation header in one lifecycle
@@ -120,6 +133,9 @@ pub(super) async fn loopback_hosted_document_blob(
     AxumPath((graph_id, document_id)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &document_id) {
         return response;
     }
     // The bytes and incarnation header are one identity-bearing snapshot.
@@ -150,6 +166,9 @@ pub(super) async fn loopback_hosted_block_context(
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &document_id) {
         return response;
     }
     let block_id = params

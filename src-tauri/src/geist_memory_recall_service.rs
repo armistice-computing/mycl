@@ -106,7 +106,9 @@ pub(super) fn mcp_local_recall_memories(
         }));
     }
 
-    Ok(shared_memory_recall(&store, arguments))
+    let mut result = shared_memory_recall(&store, arguments);
+    result["memoryQueueDocumentId"] = serde_json::json!(crate::geist_memory_queue::queue_document_id(&graph_dir)?);
+    Ok(result)
 }
 
 /// `recall` as the dispatcher calls it: the shared recall, plus the caller's

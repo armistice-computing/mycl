@@ -36,6 +36,7 @@ const CRDT_OPERATION_SCOPE_RULES: &[CrdtOperationScopeRule] = &[
         &["documents.write.crdt", "workspace.write.crdt"],
     ),
     crdt_rule("workspace.createDocument", &["workspace.write.crdt"]),
+    crdt_rule("workspace.ensureTagPage", &["workspace.write.crdt"]),
     crdt_rule("workspace.updateDocument", &["workspace.write.crdt"]),
     crdt_rule("workspace.createFolder", &["workspace.write.crdt"]),
     crdt_rule("workspace.updateFolder", &["workspace.write.crdt"]),

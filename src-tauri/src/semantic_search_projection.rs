@@ -24,10 +24,16 @@ pub(super) fn ranked_semantic_hits(
     blocks: &[SemanticBlockEmbedding],
     query_vector: &[f32],
     limit: usize,
+    excluded_document_id: Option<&str>,
 ) -> Vec<SemanticSearchHit> {
     let mut hits = blocks
         .iter()
         .filter(|block| block.vector.len() == query_vector.len())
+        .filter(|block| {
+            excluded_document_id
+                .map(|document_id| block.document_id != document_id)
+                .unwrap_or(true)
+        })
         .map(|block| (dot_product(query_vector, &block.vector), block))
         .collect::<Vec<_>>();
     hits.sort_by(|left, right| right.0.total_cmp(&left.0));
@@ -229,12 +235,26 @@ mod tests {
             semantic_block("doc-wrong", "wrong", vec![1.0, 0.0, 0.0]),
         ];
 
-        let hits = ranked_semantic_hits(&blocks, &[1.0, 0.0], 10);
+        let hits = ranked_semantic_hits(&blocks, &[1.0, 0.0], 10, None);
 
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].block_id, "high");
         assert_eq!(hits[0].score, 1.0);
         assert_eq!(hits[1].block_id, "low");
         assert_eq!(hits[1].score, 0.0);
+    }
+
+    #[test]
+    fn ranked_semantic_hits_excludes_a_document_before_the_limit() {
+        let blocks = vec![
+            semantic_block("geist-memory-queue", "private", vec![1.0, 0.0]),
+            semantic_block("ordinary-search", "public", vec![0.5, 0.0]),
+        ];
+
+        let hits = ranked_semantic_hits(&blocks, &[1.0, 0.0], 1, Some("geist-memory-queue"));
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].document_id, "ordinary-search");
+        assert_eq!(hits[0].block_id, "public");
     }
 }

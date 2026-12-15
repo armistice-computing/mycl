@@ -76,6 +76,35 @@
         "rememberer"
       ]
     },
+    "window_memory_queue": {
+      "required": [],
+      "properties": [
+        "action",
+        "graphId",
+        "graph_id",
+        "number"
+      ]
+    },
+    "window_song_archive": {
+      "required": [],
+      "properties": [
+        "action",
+        "blockId",
+        "graphId",
+        "graph_id",
+        "observer"
+      ]
+    },
+    "search_song_archive": {
+      "required": [],
+      "properties": [
+        "graphId",
+        "graph_id",
+        "limit",
+        "observer",
+        "query"
+      ]
+    },
     "archive_memories": {
       "required": [],
       "properties": [

@@ -12,6 +12,7 @@ use crate::{
     loopback_owner_routes::loopback_owner_router, loopback_rdf_routes::loopback_rdf_router,
     loopback_restore_routes::loopback_restore_router,
     loopback_salience_routes::loopback_salience_router,
+    loopback_tag_routes::loopback_tag_router,
     loopback_state::LoopbackState,
     loopback_time_travel_routes::loopback_time_travel_router,
     loopback_wire_routes::loopback_wire_router, runtime_config::LOCAL_UPLOAD_REQUEST_MAX_BYTES,
@@ -82,6 +83,7 @@ pub(super) fn loopback_router(state: Arc<LoopbackState>) -> Router {
         .merge(loopback_document_router())
         .merge(loopback_entity_router())
         .merge(loopback_salience_router())
+        .merge(loopback_tag_router())
         .merge(loopback_activity_router())
         .merge(loopback_artifact_router())
         .merge(loopback_navigation_router())

@@ -27,6 +27,7 @@ pub(crate) mod import_vault_ops;
 pub(crate) mod persistence_coordinator;
 pub mod projection;
 pub mod rooms;
+pub(crate) mod tag_chips;
 pub(crate) mod upload_ingest_ops;
 #[doc(hidden)]
 pub mod web_clip_ops;

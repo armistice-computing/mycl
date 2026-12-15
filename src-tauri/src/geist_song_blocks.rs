@@ -107,6 +107,11 @@ pub(crate) fn song_document_blocks(store: &LocalSongStore) -> Vec<BlockSnapshot>
 }
 
 pub(crate) fn song_archive_blocks(store: &LocalSongStore) -> Vec<BlockSnapshot> {
+    let archives = store.archives.iter().enumerate().collect::<Vec<_>>();
+    song_archive_blocks_for(&archives)
+}
+
+pub(crate) fn song_archive_blocks_for(archives: &[(usize, &crate::geist_song_store::LocalSongArchiveRecord)]) -> Vec<BlockSnapshot> {
     let mut blocks = Vec::new();
     let mut order = 0.0;
     blocks.push(BlockSnapshot {
@@ -121,7 +126,7 @@ pub(crate) fn song_archive_blocks(store: &LocalSongStore) -> Vec<BlockSnapshot> 
         marks: Vec::new(),
     });
     order += 1.0;
-    for (archive_index, archive) in store.archives.iter().enumerate() {
+    for (archive_index, archive) in archives {
         blocks.push(BlockSnapshot {
             id: format!("songs-archive-{archive_index}"),
             block_type: "heading".to_string(),

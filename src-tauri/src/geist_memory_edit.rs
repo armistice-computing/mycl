@@ -200,6 +200,9 @@ pub(crate) fn replace_in_memories(
     if let Err(error) = materialize_memory_store(&graph_dir, &store) {
         warnings.push(format!("memory index: {error}"));
     }
+    if let Err(error) = crate::geist_memory_queue::publish_memory_queue(app, graph_id) {
+        warnings.push(format!("memory queue projection: {error}"));
+    }
     if let Err(error) = touch_graph_updated_at(&graph_dir) {
         warnings.push(error.to_string());
     }

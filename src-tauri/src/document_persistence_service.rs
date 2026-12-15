@@ -506,6 +506,14 @@ fn save_document_with_tombstone_fence(
         &document.graph_id,
         &document.document_id,
     );
+    // The tag index's push: Home and tag pages re-read when tags change.
+    crate::tag_index_service::note_saved_document(
+        &app,
+        &document.graph_id,
+        &document.document_id,
+        &document.title,
+        document.tree.as_ref(),
+    );
 
     Ok(document)
 }

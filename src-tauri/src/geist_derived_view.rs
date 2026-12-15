@@ -28,6 +28,7 @@ fn derived_capability(cap: &str) -> bool {
             | "narrative.local.archive"
             | "narrative.local.diary"
             | "memory.local.archive"
+            | "memory.local.queue"
             | "salience.local.importance"
     )
 }

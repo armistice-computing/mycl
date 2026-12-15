@@ -1,5 +1,5 @@
-//! Deliberate, memory-owned record links. These are not workspace wires and
-//! must not feed judgment topology or refresh attention on read.
+//! Deliberate memory-owned anchors. Their generated projection uses record-family
+//! workspace wires, which do not feed judgment topology or refresh attention on read.
 use crate::{
     app_runtime::AppHandle,
     geist_memory_store::{memory_sort_key, read_memory_store, LocalMemoryRecord, LocalMemoryStore},

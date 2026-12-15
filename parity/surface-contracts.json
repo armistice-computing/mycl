@@ -395,6 +395,21 @@
       "exposure": "enabled"
     },
     {
+      "name": "tag-index-routes",
+      "status": "local-only",
+      "ownerAdapter": "Rust loopback reads of the tag index (tag rework) over the RDF projection",
+      "schema": "parity/local-openapi.json",
+      "liveProbe": "cargo tag_pages_tests::the_tag_index_reads_todos_and_tag_pages_and_bumps_its_revision",
+      "note": "Home's open todos and one tag page's gathered blocks. The push is tagIndex.revision in the workspace room.",
+      "routes": [
+        "GET /tags/{graph_id}/todos",
+        "GET /tags/{graph_id}/pages/{tag_id}/blocks"
+      ],
+      "schemaStatus": "accepted",
+      "semanticStatus": "accepted",
+      "exposure": "enabled"
+    },
+    {
       "name": "salience-value-routes",
       "status": "accepted",
       "ownerAdapter": "Rust loopback salience aliases over the durable local value store",

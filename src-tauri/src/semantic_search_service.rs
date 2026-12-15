@@ -14,6 +14,7 @@ pub(super) struct SemanticSearchInput {
     pub(super) graph_id: String,
     pub(super) query: String,
     pub(super) limit: Option<usize>,
+    pub(super) excluded_document_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +67,11 @@ pub(super) fn semantic_search(
         dimensions: index.manifest.dimensions,
         indexed_at: Some(index.manifest.indexed_at.clone()),
         block_count: index.blocks.len(),
-        hits: ranked_semantic_hits(&index.blocks, &query_vector, limit),
+        hits: ranked_semantic_hits(
+            &index.blocks,
+            &query_vector,
+            limit,
+            input.excluded_document_id.as_deref(),
+        ),
     })
 }

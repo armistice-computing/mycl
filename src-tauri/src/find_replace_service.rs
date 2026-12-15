@@ -747,6 +747,10 @@ pub(super) async fn mcp_local_find_replace(
                         && !candidate.body_matches
                         && !candidate.comments_match
                         && !has_choice => {}
+                // The projected text shows a chip as #name, which the
+                // document's own text does not hold; a redaction changes
+                // tag names itself (redaction_reach), so this is no news.
+                Err(error) if redact && error.contains("holds no match") => {}
                 Err(error) => skipped.push(json!({ "documentId": document_id, "title": candidate.title, "reason": error })),
             }
         }
@@ -767,6 +771,9 @@ pub(super) async fn mcp_local_find_replace(
                 .await;
                 match outcome {
                     Ok(_) => renamed.push(json!({ "documentId": document_id, "from": candidate.title, "to": new_title })),
+                    // A redaction renames tag pages itself, after this loop
+                    // (redaction_reach), so the lock's refusal is no news.
+                    Err(error) if redact && error.contains(crate::crdt_engine::tag_chips::TAG_TITLE_LOCKED) => {}
                     Err(error) => skipped.push(json!({ "documentId": document_id, "title": candidate.title, "reason": format!("title: {error}") })),
                 }
             }
@@ -886,7 +893,20 @@ pub(super) async fn mcp_local_find_replace(
             warnings.push("restorePoint was asked for and not made: a redaction makes none, because a restore point keeps the words".to_string());
         }
         let any_case = FindSpec::new(&find, is_regex, false, whole_word)?;
-        let mut reached = crate::redaction_reach::reach(&app, &graph_id, &spec, &any_case, &replacement).await;
+        // The tag pass finds its documents in the RDF projection: save
+        // everything first, so a chip written a moment ago is there (review 3).
+        if let Err(error) = crate::crdt_projection_flush::flush_graph_projection(app.clone(), &graph_id).await {
+            warnings.push(format!("not everything could be saved before tag names were looked for: {error}"));
+        }
+        let tag_find = crate::redaction_reach::TagFind { find: &find, regex: is_regex, whole_word };
+        let mut reached = crate::redaction_reach::reach(&app, &graph_id, &spec, &any_case, &tag_find, &replacement).await;
+        // The documents whose tag names changed join the ones whose text
+        // did, so their older versions are cleared too.
+        let tag_documents: Vec<Value> = reached
+            .as_object_mut()
+            .and_then(|reached| reached.remove("tagDocumentIds"))
+            .and_then(|ids| ids.as_array().cloned())
+            .unwrap_or_default();
         for warning in reached["warnings"].as_array().cloned().unwrap_or_default() {
             if let Some(warning) = warning.as_str() {
                 warnings.push(warning.to_string());
@@ -901,11 +921,14 @@ pub(super) async fn mcp_local_find_replace(
         if let Err(error) = crate::crdt_projection_flush::flush_graph_projection(app.clone(), &graph_id).await {
             warnings.push(format!("not everything could be saved before the older versions were cleared: {error}"));
         }
-        let changed_now: Vec<String> = changed
+        let mut changed_now: Vec<String> = changed
             .iter()
             .chain(renamed.iter())
             .filter_map(|entry: &Value| entry["documentId"].as_str().map(str::to_string))
+            .chain(tag_documents.iter().filter_map(|id| id.as_str().map(str::to_string)))
             .collect();
+        changed_now.sort();
+        changed_now.dedup();
         let mut past = crate::redaction_reach::clear_the_past(&app, &graph_id, &any_case, changed_now).await;
         for warning in past["warnings"].as_array().cloned().unwrap_or_default() {
             if let Some(warning) = warning.as_str() {
@@ -934,6 +957,42 @@ pub(super) async fn mcp_local_find_replace(
                 Value::Null
             }
         };
+        // A tag name holds the words joined ("john-smith"), which the find
+        // as written does not match. The proof also looks for those forms,
+        // ignoring case as tag names are lowercase (review 3).
+        let tag_forms: Vec<FindSpec> = crate::crdt_engine::tag_chips::tag_name_specs(&find, is_regex, false)
+            .unwrap_or_default()
+            .into_iter()
+            .skip(1)
+            .collect();
+        if !tag_forms.is_empty() && proof.is_object() {
+            let profile_dir = crate::profile_paths::profile_dir(&app)?;
+            let graph_id = graph_id.clone();
+            let forms = match crate::search_executor::run(move || {
+                Ok(tag_forms
+                    .iter()
+                    .map(|spec| json!(crate::redaction_proof::search(&profile_dir, &graph_id, spec)))
+                    .collect::<Vec<Value>>())
+            })
+            .await
+            {
+                Ok(forms) => forms,
+                Err(error) => {
+                    // Not knowing is not clean (review 4).
+                    warnings.push(format!("the proof could not look for the joined forms of the words in tag names: {error}"));
+                    proof["clean"] = json!(false);
+                    Vec::new()
+                }
+            };
+            let found: Vec<Value> = forms
+                .into_iter()
+                .filter(|form| form["places"].as_object().is_some_and(|places| !places.is_empty()))
+                .collect();
+            if !found.is_empty() {
+                proof["clean"] = json!(false);
+                proof["tagNameForms"] = Value::Array(found);
+            }
+        }
     }
 
     let mut answer = json!({

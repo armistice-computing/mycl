@@ -4889,7 +4889,8 @@
         "description": "Local native loopback route. Surface status: implemented-local-ydoc-bytes. Scope mode: all.",
         "x-sophia-status": "implemented-local-ydoc-bytes",
         "x-sophia-required-scopes": [
-          "workspace.read"
+          "workspace.read",
+          "memory.read"
         ],
         "x-sophia-scope-mode": "all",
         "parameters": [
@@ -10271,6 +10272,138 @@
         "parameters": [
           {
             "name": "graph_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rejected request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing, invalid, or forbidden local loopback bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/tags/{graph_id}/todos": {
+      "get": {
+        "operationId": "getTagsGraphIdTodos",
+        "tags": [
+          "tags"
+        ],
+        "summary": "GET /tags/{graph_id}/todos",
+        "description": "Local native loopback route. Surface status: implemented. Scope mode: all.",
+        "x-sophia-status": "implemented",
+        "x-sophia-required-scopes": [
+          "documents.read"
+        ],
+        "x-sophia-scope-mode": "all",
+        "parameters": [
+          {
+            "name": "graph_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rejected request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing, invalid, or forbidden local loopback bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/tags/{graph_id}/pages/{tag_id}/blocks": {
+      "get": {
+        "operationId": "getTagsGraphIdPagesTagIdBlocks",
+        "tags": [
+          "tags"
+        ],
+        "summary": "GET /tags/{graph_id}/pages/{tag_id}/blocks",
+        "description": "Local native loopback route. Surface status: implemented. Scope mode: all.",
+        "x-sophia-status": "implemented",
+        "x-sophia-required-scopes": [
+          "documents.read"
+        ],
+        "x-sophia-scope-mode": "all",
+        "parameters": [
+          {
+            "name": "graph_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tag_id",
             "in": "path",
             "required": true,
             "schema": {

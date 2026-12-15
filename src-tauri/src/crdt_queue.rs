@@ -298,6 +298,19 @@ fn normalize_payload_ids(kind: &str, payload: &mut serde_json::Value, enqueue_ti
             inject_order_if_absent(obj, enqueue_timestamp);
             inject_updated_at_if_absent(obj, enqueue_timestamp);
         }
+        "workspace.ensureTagPage" => {
+            // The id a new tag page takes. Chosen here, at enqueue, so the
+            // journal records it and a replay names the same page.
+            let missing = obj.get("candidateTagId").map(|v| v.is_null()).unwrap_or(true);
+            if missing {
+                obj.insert(
+                    "candidateTagId".to_string(),
+                    serde_json::json!(format!("tag-{}", &Uuid::new_v4().simple().to_string()[..12])),
+                );
+            }
+            inject_order_if_absent(obj, enqueue_timestamp);
+            inject_updated_at_if_absent(obj, enqueue_timestamp);
+        }
         "workspace.updateDocument" => {
             inject_updated_at_if_absent(obj, enqueue_timestamp);
         }

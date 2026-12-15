@@ -1,7 +1,7 @@
 {
-  "restSurfaceSha256": "ec7462e8d4129abcefc0a11e9dc3869dfae20a6a3f3b0a599088c40680c5c581",
-  "mcpSurfaceSha256": "296e9873e10bb452a4b68fd5f664b681d00b5a483c906f88f463c084a984b82f",
-  "effectRegistrySha256": "712a1c9fe6c58390786633b1c5c67b1d68e177ad4f3a4b12e208c9d719a3c826",
+  "restSurfaceSha256": "59d635bcb93da79eabd8d27745199b9084c0115b600d90c1b6f48788ac41f140",
+  "mcpSurfaceSha256": "6145cc4f6370aff89a31a2cf5741699053713d63f2492fd3253223916f44d8ab",
+  "effectRegistrySha256": "822b3f1ad16a8526d96dd1ca1db2cd2686b4c9164b2b83b68d660b3ccfc8a076",
   "restGlobal": [
     "GET /api/artifacts/ingestion/approaches",
     "GET /api/artifacts/ingestion/docling/status",
@@ -68,6 +68,8 @@
     "GET /navigation/{graph_id}/folders",
     "GET /navigation/{graph_id}/folders/{folder_id}",
     "GET /salience/{graph_id}/blocks/values",
+    "GET /tags/{graph_id}/pages/{tag_id}/blocks",
+    "GET /tags/{graph_id}/todos",
     "GET /v1/documents/{graph_id}/{doc_id}/snapshots",
     "GET /v1/documents/{graph_id}/{doc_id}/snapshots/count",
     "GET /v1/documents/{graph_id}/{doc_id}/snapshots/{snapshot_id}/html",
@@ -288,6 +290,7 @@
     "search",
     "search_blocks",
     "search_documents",
+    "search_song_archive",
     "set_home_graph",
     "sing",
     "sparql_query",
@@ -303,6 +306,8 @@
     "revaluate",
     "flush_crdt",
     "write_document",
+    "window_memory_queue",
+    "window_song_archive",
     "diary",
     "read_diary",
     "attune"

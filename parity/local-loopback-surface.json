@@ -613,7 +613,8 @@
       "path": "/documents/{graph_id}/workspace/blob",
       "status": "implemented-local-ydoc-bytes",
       "scopes": [
-        "workspace.read"
+        "workspace.read",
+        "memory.read"
       ]
     },
     {
@@ -1261,6 +1262,22 @@
     },
     {
       "method": "GET",
+      "path": "/tags/{graph_id}/todos",
+      "status": "implemented",
+      "scopes": [
+        "documents.read"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/tags/{graph_id}/pages/{tag_id}/blocks",
+      "status": "implemented",
+      "scopes": [
+        "documents.read"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/emporium/vocabs",
       "status": "cell-emporium-not-in-loopback-openapi",
       "scopes": [],
@@ -1384,6 +1401,29 @@
     {
       "name": "recall",
       "status": "implemented-local-memory-store",
+      "scopes": [
+        "memory.read"
+      ]
+    },
+    {
+      "name": "window_memory_queue",
+      "status": "implemented-local-memory-queue",
+      "scopes": [
+        "memory.read",
+        "memory.write"
+      ]
+    },
+    {
+      "name": "window_song_archive",
+      "status": "implemented-local-song-archive",
+      "scopes": [
+        "memory.read",
+        "memory.write"
+      ]
+    },
+    {
+      "name": "search_song_archive",
+      "status": "implemented-local-song-archive",
       "scopes": [
         "memory.read"
       ]

@@ -154,6 +154,8 @@ async fn flush_after_crdt_job(
         | "import.vault"
         | "graph.importArchive"
         | "workspace.createDocument"
+        | "workspace.ensureTagPage"
+        | "workspace.redactTagPages"
         | "workspace.updateDocument"
         | "workspace.deleteDocument"
         | "workspace.createFolder"

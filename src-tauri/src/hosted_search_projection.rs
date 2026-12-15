@@ -3,6 +3,7 @@ use crate::{
     json_utils::{json_number, json_string},
     mcp_search_service::mcp_local_search_blocks,
     mcp_utils::{mcp_arg_string, mcp_required_graph_id},
+    paths::existing_graph_dir,
     semantic_service::{semantic_search, SemanticSearchInput},
     text_utils::text_preview,
 };
@@ -82,12 +83,23 @@ pub(super) fn hosted_block_search_response(
     app: AppHandle,
     input: &serde_json::Value,
     mode: &str,
+    memory_read: bool,
 ) -> Result<serde_json::Value, String> {
+    let excluded_document_id = if memory_read {
+        None
+    } else {
+        let graph_id = mcp_required_graph_id(input)?;
+        let graph_dir = existing_graph_dir(&app, &graph_id)?;
+        Some(crate::geist_memory_queue::queue_document_id(&graph_dir)?)
+    };
     let mut arguments = input.clone();
     let Some(object) = arguments.as_object_mut() else {
         return Err("search request body must be an object".to_string());
     };
     object.insert("mode".to_string(), serde_json::json!(mode));
+    if let Some(queue_id) = excluded_document_id {
+        object.insert("_excludeDocumentId".to_string(), serde_json::json!(queue_id));
+    }
     let local = mcp_local_search_blocks(app, &arguments)?;
     let results = local
         .get("results")
@@ -126,18 +138,26 @@ pub(super) fn hosted_block_search_response(
 pub(super) fn hosted_semantic_search_response(
     app: AppHandle,
     input: &serde_json::Value,
+    memory_read: bool,
 ) -> Result<serde_json::Value, String> {
     let graph_id = mcp_required_graph_id(input)?;
     let query = mcp_arg_string(input, &["query"]).ok_or_else(|| "query is required".to_string())?;
     let limit = search_body_usize(input, &["limit"], 10).clamp(1, 100);
     let min_score = search_body_f64(input, &["minScore", "min_score"], 0.0);
     let doc_filter = mcp_arg_string(input, &["docFilter", "doc_filter"]);
+    let excluded_document_id = if memory_read {
+        None
+    } else {
+        let graph_dir = existing_graph_dir(&app, &graph_id)?;
+        Some(crate::geist_memory_queue::queue_document_id(&graph_dir)?)
+    };
     let result = semantic_search(
         app,
         SemanticSearchInput {
             graph_id,
             query: query.clone(),
             limit: Some(limit),
+            excluded_document_id: excluded_document_id.clone(),
         },
     )?;
     let hits = result
@@ -150,6 +170,12 @@ pub(super) fn hosted_semantic_search_response(
                 .map(|document_id| hit.document_id == document_id)
                 .unwrap_or(true)
         })
+        .filter(|hit| {
+            excluded_document_id
+                .as_deref()
+                .map(|document_id| hit.document_id != document_id)
+                .unwrap_or(true)
+        })
         .map(|hit| {
             serde_json::json!({
                 "block_id": hit.block_id,
@@ -159,6 +185,7 @@ pub(super) fn hosted_semantic_search_response(
                 "score": hit.score,
             })
         })
+        .take(limit)
         .collect::<Vec<_>>();
     Ok(serde_json::json!({
         "query": query,

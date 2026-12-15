@@ -347,6 +347,7 @@ async fn drain_recovered_then_start_cell_services(app_handle: AppHandle) -> Resu
     crate::vault_runtime::start(app_handle.clone());
     crate::artifact_maintenance::start_artifact_maintenance(app_handle.clone());
     crate::geist_important_blocks::schedule_startup_rebuilds(&app_handle);
+    crate::geist_collection_window::schedule_startup_publication(&app_handle);
     // Nightly dreaming runs in the app (the house's node), not in headless
     // cells, which exit when idle. Each graph is off until its person opts in.
     #[cfg(feature = "desktop")]

@@ -139,6 +139,7 @@ pub(super) fn mcp_local_search(
         mcp_arg_usize(arguments, &["documentLimit"], if blocks { 5 } else { 10 }).clamp(1, SEARCH_LIST_MAX);
     let block_limit =
         mcp_arg_usize(arguments, &["blockLimit"], if titles { 10 } else { 15 }).clamp(1, SEARCH_LIST_MAX);
+    let excluded_document_id = mcp_arg_string(arguments, &["_excludeDocumentId"]);
 
     let mut response = serde_json::json!({ "graphId": graph_id, "queries": queries });
     if titles {
@@ -176,6 +177,7 @@ pub(super) fn mcp_local_search(
                 "mode": mode,
                 "limit": block_limit,
                 "docFilter": doc_filter,
+                "_excludeDocumentId": excluded_document_id,
             }),
         )?;
         let hits = found["results"].as_array_mut().map(std::mem::take).unwrap_or_default();
@@ -542,6 +544,7 @@ pub(super) fn mcp_local_search_blocks(
     }
     let limit = mcp_arg_usize(arguments, &["limit"], 30).clamp(1, 100);
     let doc_filter = mcp_arg_string(arguments, &["docFilter", "doc_filter"]);
+    let excluded_document_id = mcp_arg_string(arguments, &["_excludeDocumentId"]);
     // Case-INSENSITIVE by default: search is a recall surface, and no
     // caller (agents included — the tool schema never mentioned the flag)
     // was passing this consciously. "Settlement" should find "settlement".
@@ -566,6 +569,14 @@ pub(super) fn mcp_local_search_blocks(
     let timing = crate::search_timing::stage("lexical_scan");
     let lexical_hits = if let Some(documents) = documents.as_ref() {
         ranked_lexical_block_hits(&documents, &queries, doc_filter.as_deref(), case_sensitive)
+            .into_iter()
+            .filter(|hit| {
+                excluded_document_id
+                    .as_deref()
+                    .map(|document_id| hit.document_id != document_id)
+                    .unwrap_or(true)
+            })
+            .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -596,6 +607,7 @@ pub(super) fn mcp_local_search_blocks(
                         graph_id: graph_id.clone(),
                         query: query.clone(),
                         limit: Some(fetch_limit),
+                        excluded_document_id: excluded_document_id.clone(),
                     },
                 ) {
                     Ok(search_result) => {
@@ -607,6 +619,12 @@ pub(super) fn mcp_local_search_blocks(
                                 doc_filter
                                     .as_deref()
                                     .map(|document_id| hit.document_id == document_id)
+                                    .unwrap_or(true)
+                            })
+                            .filter(|hit| {
+                                excluded_document_id
+                                    .as_deref()
+                                    .map(|document_id| hit.document_id != document_id)
                                     .unwrap_or(true)
                             })
                             .collect::<Vec<_>>();

@@ -2,7 +2,7 @@ pub(crate) use crate::geist_song_projection::song_music_json;
 use crate::{
     clock::timestamp,
     geist_projection_document::write_geist_projection_document,
-    geist_song_projection::{song_archive_blocks, song_document_blocks},
+    geist_song_projection::song_document_blocks,
     geist_song_rdf::reconcile_song_store,
     storage::{create_dir_all, read_json, write_json},
 };
@@ -176,6 +176,14 @@ fn write_song_store(graph_dir: &Path, store: &LocalSongStore) -> Result<(), Stri
 }
 
 pub(crate) fn persist_song_store(app: &crate::app_runtime::AppHandle, graph_dir: &Path, store: &LocalSongStore) -> Result<Vec<String>, String> {
+    persist_song_store_with_archive_window(app, graph_dir, store, false)
+}
+
+pub(crate) fn persist_song_store_latest_archive(app: &crate::app_runtime::AppHandle, graph_dir: &Path, store: &LocalSongStore) -> Result<Vec<String>, String> {
+    persist_song_store_with_archive_window(app, graph_dir, store, true)
+}
+
+fn persist_song_store_with_archive_window(app: &crate::app_runtime::AppHandle, graph_dir: &Path, store: &LocalSongStore, latest_archive: bool) -> Result<Vec<String>, String> {
     write_song_store(graph_dir, store)?;
     let mut warnings = Vec::new();
     let song_result = (|| { write_geist_projection_document(
@@ -194,21 +202,14 @@ pub(crate) fn persist_song_store(app: &crate::app_runtime::AppHandle, graph_dir:
     ) })();
     if let Err(error) = song_result { warnings.push(error); }
     if !store.archives.is_empty() {
-        let archive_result = (|| { write_geist_projection_document(
-            app,
-            graph_dir,
-            &store.graph_id,
-            &crate::legacy_geist_import::projection_document_id(graph_dir, &past_songs_doc_id(&store.observer))?,
-            "Songs Archive",
-            song_archive_blocks(store),
-            vec![
-                "document.local.read".to_string(),
-                "document.local.materialize.rdf".to_string(),
-                "narrative.local.archive".to_string(),
-            ],
-            None,
-        ) })();
-        if let Err(error) = archive_result { warnings.push(error); }
+        let archive_result = if latest_archive {
+            crate::geist_song_archive_window::publish_song_archive(app, store)
+        } else {
+            crate::geist_song_archive_window::republish_song_archive(app, store)
+        };
+        if let Err(error) = archive_result {
+            warnings.push(error);
+        }
     }
     // FLIP (step [2]): the SONG MO now projects by MULTI-CLASS VALUE-DIFF (the
     // union of the Song / SongVerse / SongCoda `Fixed` rdf:type spans) instead of

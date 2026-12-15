@@ -316,6 +316,14 @@
       "classification": "implemented",
       "note": "Hosted path alias queues workspace.deleteWire through the desktop workspace Y.Doc and removes the wire from snapshot/RDF."
     },
+    "GET /tags/{graph_id}/todos": {
+      "classification": "implemented",
+      "note": "Local loopback reads Home's open todos from the tag index (tag rework) over the RDF projection."
+    },
+    "GET /tags/{graph_id}/pages/{tag_id}/blocks": {
+      "classification": "implemented",
+      "note": "Local loopback reads the blocks one tag page gathers (tag rework) from the RDF projection."
+    },
     "GET /salience/{graph_id}/blocks/values": {
       "classification": "implemented",
       "note": "Local loopback exposes hosted-shaped block valuation reads over the durable local value store, including raw sums, log cumulative values, user overlays, wire counts, and composite scores."
@@ -583,6 +591,7 @@
     "revaluate": "implemented",
     "search_blocks": "implemented",
     "search_documents": "implemented",
+    "search_song_archive": "implemented",
     "set_home_graph": "implemented",
     "sing": "implemented",
     "sparql_query": "implemented",
@@ -630,7 +639,9 @@
     "source_push": "implemented",
     "source_rebuild": "implemented",
     "sparql_query_named": "implemented",
-    "flush_crdt": "implemented"
+    "flush_crdt": "implemented",
+    "window_memory_queue": "implemented",
+    "window_song_archive": "implemented"
   },
   "notes": {
     "delete_blocks": "Hosted MCP exposes a multi-target `delete` tool (docs, folders, wires, blocks). The local loopback exposes `delete_blocks` as the explicit block-target variant for now; the multi-target `delete` tool can route to it once folder/wire deletes also exist locally."

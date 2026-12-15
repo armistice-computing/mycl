@@ -115,6 +115,45 @@ pub(crate) async fn apply_classified(
             ))?;
             value
         }
+        "workspace.bumpTagIndex" => {
+            commit_hot!(update_workspace_doc_checked(&room, |_doc, txn| {
+                write_tag_index_revision(txn)
+            }))
+        }
+        "workspace.redactTagPages" => {
+            let (operation_id, completed_at) = (operation.operation_id.clone(), operation.enqueue_timestamp.clone());
+            commit_hot!(update_workspace_doc_checked(&room, |_doc, txn| {
+                redact_tag_pages(txn, payload, &operation_id, &completed_at)
+            }))
+        }
+        "workspace.ensureTagPage" => {
+            let value = creation_phase!(&graph_id, "hot-workspace", commit_hot!(update_workspace_doc_checked(&room, |_doc, txn| {
+                ensure_tag_page_row(txn, &graph_dir, payload)
+            })));
+            let tag_id = value
+                .get("tagId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workspace.ensureTagPage result is missing tagId".to_string())?
+                .to_string();
+            let title = value
+                .get("title")
+                .or_else(|| value.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            // Always provision, even for an existing tag: it is idempotent,
+            // and a crash between the hot commit and the body leaves a row
+            // that a replay (which finds the name in the map) must complete.
+            creation_phase!(&graph_id, "provision-document", crate::document_service::create_document_with_lease(
+                app.clone(),
+                crate::document_types::CreateDocumentInput {
+                    graph_id: graph_id.clone(),
+                    document_id: Some(tag_id),
+                    title,
+                },
+            ))?;
+            value
+        }
         "workspace.updateDocument" => {
             let document_id = operation
                 .document_id
@@ -133,6 +172,9 @@ pub(crate) async fn apply_classified(
                 .clone()
                 .or_else(|| string_payload(payload, "documentId"))
                 .ok_or_else(|| "delete document operation is missing documentId".to_string())?;
+            if super::tag_chips::is_fixed_tag_page(&document_id) {
+                return Err(super::tag_chips::FIXED_TAG_PAGE_KEPT.to_string());
+            }
             if crate::ids::validate_local_id(&document_id, "document_id").is_err() {
                 // A client can write any key into the workspace map. A row
                 // whose id is not a local id names no document and has no
@@ -240,6 +282,9 @@ pub(crate) async fn apply_classified(
                     deleted_folders = folders;
                 }
             }
+            // A recovered plan predates the rescue above; never delete a
+            // fixed tag page from it either.
+            child_documents.retain(|id| !super::tag_chips::is_fixed_tag_page(id));
             let (child_documents, stray_rows) = split_stray_rows(child_documents);
             if hard {
                 for document_id in &child_documents {
@@ -886,6 +931,293 @@ pub(crate) fn document_exists_in_workspace(doc: &Doc, document_id: &str) -> bool
         .is_some_and(|documents| documents.contains_key(&txn, document_id))
 }
 
+/// The current title of a tag page, or None when the row is not a tag page.
+fn tag_page_title<T: ReadTxn>(txn: &T, document_id: &str) -> Option<String> {
+    let documents = txn.get_map("documents")?;
+    let Out::YMap(entry) = documents.get(txn, document_id)? else {
+        return None;
+    };
+    match entry.get(txn, "kind") {
+        Some(Out::Any(Any::String(kind))) if &*kind == super::tag_chips::TAG_PAGE_KIND => {}
+        _ => return None,
+    }
+    match entry.get(txn, "title") {
+        Some(Out::Any(Any::String(title))) => Some(title.to_string()),
+        _ => Some(String::new()),
+    }
+}
+
+/// A tag page's title is its tag (tag rework, December 6: no renaming).
+/// Refuse a write that would change it; the same title is an echo and passes.
+/// Runs before the row is touched, so a refusal leaves nothing half-written.
+fn refuse_tag_title_change<T: ReadTxn>(txn: &T, document_id: &str, title: &str) -> Result<(), String> {
+    match tag_page_title(txn, document_id) {
+        Some(current) if current != title => Err(super::tag_chips::TAG_TITLE_LOCKED.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The locked title of a tag page, read from the authoritative workspace
+/// Y.Doc, or None for any other document. document.write uses it to keep a
+/// tag page's title (and to refuse a different one) before it rewrites the
+/// body.
+pub(crate) fn tag_page_title_in_workspace(doc: &Doc, document_id: &str) -> Option<String> {
+    tag_page_title(&doc.transact(), document_id)
+}
+
+/// Write or refresh a tag page's workspace row: the ordinary document row
+/// (at the graph's root when new) plus `kind: "tag"`. `value` carries the
+/// injected order and updatedAt.
+fn write_tag_page_row(
+    txn: &mut TransactionMut<'_>,
+    tag_id: &str,
+    title: &str,
+    value: &JsonMap<String, Value>,
+) -> Result<(), String> {
+    let mut row = JsonMap::new();
+    row.insert("documentId".into(), json!(tag_id));
+    row.insert("title".into(), json!(title));
+    row.insert("parentId".into(), Value::Null);
+    row.insert("preserveParent".into(), json!(true));
+    row.insert("preserveOrder".into(), json!(true));
+    for key in ["order", "updatedAt"] {
+        if let Some(found) = value.get(key) {
+            row.insert(key.into(), found.clone());
+        }
+    }
+    write_workspace_document(txn, &Value::Object(row))?;
+    let documents = txn.get_or_insert_map("documents");
+    let entry = child_map(&documents, txn, tag_id);
+    entry.insert(txn, "kind", super::tag_chips::TAG_PAGE_KIND);
+    Ok(())
+}
+
+/// The tag page that a name names: the live tag page titled with it, the
+/// oldest first (by createdAt, then id) when a redaction left two.
+fn tag_page_named<T: ReadTxn>(txn: &T, name: &str) -> Option<String> {
+    let documents = txn.get_map("documents")?;
+    let mut best: Option<(f64, String)> = None;
+    // One read of each row's kind and title, nothing more (review 4).
+    for (id, entry) in documents.iter(txn) {
+        let Out::YMap(row) = entry else { continue };
+        let is_tag = matches!(row.get(txn, "kind"), Some(Out::Any(Any::String(kind))) if &*kind == super::tag_chips::TAG_PAGE_KIND);
+        if !is_tag || !matches!(row.get(txn, "title"), Some(Out::Any(Any::String(title))) if &*title == name) {
+            continue;
+        }
+        let created = map_number(txn, &row, "createdAt").unwrap_or(f64::MAX);
+        let candidate = (created, id.to_string());
+        if best.as_ref().map_or(true, |current| {
+            candidate.0 < current.0 || (candidate.0 == current.0 && candidate.1 < current.1)
+        }) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// workspace.ensureTagPage (tag rework, Delta's contract msg-59dfbd93).
+/// Idempotent: a name already in the `tags` map with a live row returns its
+/// id. `todo` is always `tag-todo`. Any other new name takes the
+/// `candidateTagId` the queue injected at enqueue, so a replay of the same
+/// operation names the same page. A name whose page was deleted gets a new
+/// page; old chips keep the old id and show their name.
+/// This never makes the done-todo page: only checking a todo does.
+fn ensure_tag_page_row(
+    txn: &mut TransactionMut<'_>,
+    graph_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
+    use super::tag_chips::{normalize_tag_name, validate_tag_name, TODO_TAG_ID};
+    let value = object_payload(payload);
+    // `todoDone: true` asks for the done-todo page, which the editor needs
+    // when a person checks a todo. Nobody types its name.
+    if boolean_value(value.get("todoDone"), false) {
+        return ensure_done_tag_page_row(txn, graph_dir, &value);
+    }
+    let name = normalize_tag_name(&string_value(value.get("name")).unwrap_or_default());
+    validate_tag_name(&name)?;
+    // A name is found among the tag pages themselves, never in a map keyed
+    // by names: a Y map keeps a deleted key for good, so a key could never be
+    // redacted, and even a hashed key would let a guess confirm the word
+    // (review 3). Only a live tag page answers.
+    // `todo` is always the fixed page, even if a redaction named another
+    // page "todo" (review 4).
+    if name == "todo" && tag_page_title(&*txn, TODO_TAG_ID).is_some() {
+        return Ok(json!({ "tagId": TODO_TAG_ID, "name": name, "created": false }));
+    }
+    if let Some(existing) = tag_page_named(&*txn, &name).filter(|_| name != "todo") {
+        return Ok(json!({ "tagId": existing, "name": name, "created": false }));
+    }
+    let tag_id = if name == "todo" {
+        TODO_TAG_ID.to_string()
+    } else {
+        string_value(value.get("candidateTagId"))
+            .ok_or_else(|| "workspace.ensureTagPage: candidateTagId is required — normalize_payload_ids must inject it".to_string())?
+    };
+    refuse_unusable_tag_id(&*txn, graph_dir, &tag_id)?;
+    write_tag_page_row(txn, &tag_id, &name, &value)?;
+    Ok(json!({ "tagId": tag_id, "name": name, "created": true }))
+}
+
+/// The done-todo page's row (`tag-todo-done`, titled "Done"). Only checking a
+/// todo asks for it.
+fn ensure_done_tag_page_row(
+    txn: &mut TransactionMut<'_>,
+    graph_dir: &Path,
+    value: &JsonMap<String, Value>,
+) -> Result<Value, String> {
+    use super::tag_chips::{TODO_DONE_TAG_ID, TODO_DONE_TITLE};
+    let created = tag_page_title(&*txn, TODO_DONE_TAG_ID).is_none();
+    if created {
+        refuse_unusable_tag_id(&*txn, graph_dir, TODO_DONE_TAG_ID)?;
+        write_tag_page_row(txn, TODO_DONE_TAG_ID, TODO_DONE_TITLE, value)?;
+    }
+    Ok(json!({ "tagId": TODO_DONE_TAG_ID, "name": "todo", "title": TODO_DONE_TITLE, "created": created }))
+}
+
+/// A new tag page's id must be a local id, not tombstoned (a deleted page is
+/// recreated only through document.write's trusted path), and not an
+/// ordinary document's row. Checked before the hot commit, so a refusal is
+/// terminal and never a retry loop (review 1, finding 1).
+fn refuse_unusable_tag_id<T: ReadTxn>(txn: &T, graph_dir: &Path, tag_id: &str) -> Result<(), String> {
+    crate::ids::validate_local_id(tag_id, "document_id")?;
+    if matches!(crate::document_tombstone_store::document_is_tombstoned(graph_dir, tag_id), Ok(true)) {
+        return Err(format!(
+            "the tag page {tag_id} was deleted; restoring a restore point from before the delete brings it back"
+        ));
+    }
+    let is_row = txn
+        .get_map("documents")
+        .is_some_and(|documents| documents.contains_key(txn, tag_id));
+    if is_row && tag_page_title(txn, tag_id).is_none() {
+        return Err(format!("{tag_id} is already an ordinary document, not a tag page"));
+    }
+    Ok(())
+}
+
+/// Ensure the done-todo page from outside the workspace op (the agent's
+/// block_set_attributes(checked) path): its row, then its body. Idempotent.
+/// Best effort: the todo is already checked when this runs, so a page that
+/// cannot be made (deleted, or its id taken) is logged and skipped, never
+/// retried. The chip shows its name until the page exists.
+pub(crate) async fn ensure_done_tag_page(
+    app: &AppHandle,
+    graph_id: &str,
+    operation_id: &str,
+    updated_at: f64,
+) -> Result<(), String> {
+    use super::tag_chips::{TODO_DONE_TAG_ID, TODO_DONE_TITLE};
+    let graph_dir = crate::graph_paths::existing_graph_dir(app, graph_id)?;
+    let room = workspace_room(app, graph_id, &graph_dir).await?;
+    let exists = room
+        .with_doc(|doc| tag_page_title_in_workspace(doc, TODO_DONE_TAG_ID).is_some())
+        .await;
+    if !exists {
+        let mut value = JsonMap::new();
+        value.insert("order".into(), json!(updated_at));
+        value.insert("updatedAt".into(), json!(updated_at));
+        let dir = graph_dir.clone();
+        let made = update_workspace_doc_checked(&room, |_doc, txn| {
+            ensure_done_tag_page_row(txn, &dir, &value)
+        })
+        .await;
+        if let Err(error) = made {
+            log::warn!("the done-todo page was not made: {error}");
+            return Ok(());
+        }
+        persist_workspace(app, graph_id, &graph_dir, &room, operation_id).await?;
+    }
+    crate::document_service::create_document_with_lease(
+        app.clone(),
+        crate::document_types::CreateDocumentInput {
+            graph_id: graph_id.to_string(),
+            document_id: Some(TODO_DONE_TAG_ID.to_string()),
+            title: TODO_DONE_TITLE.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+/// workspace.redactTagPages (internal: enqueued only by redaction_reach, and
+/// absent from the loopback scope table, so nothing outside can call it).
+/// A redaction is the one act that may rename a tag page (Eschaton, 12/07):
+/// each tag page whose title matches takes the redacted name (the same
+/// function as the chips: tag_chips::redacted_tag_name). A name names the
+/// oldest live tag page with it (tag_page_named), so when a new name
+/// collides the two stay separate and the name keeps naming the older one.
+/// The todo and Done pages keep their titles. Payload: find, regex,
+/// wholeWord, replacement (case is always ignored). A replay is a no-op: the
+/// ledger in the same transaction records it. Returns the renamed pages.
+fn redact_tag_pages(txn: &mut TransactionMut<'_>, payload: &Value, operation_id: &str, completed_at: &str) -> Result<Value, String> {
+    use super::tag_chips::{is_fixed_tag_page, redacted_tag_name, tag_name_specs};
+    if super::block_ops::read_ledger_entry(txn, operation_id).is_some() {
+        return Ok(json!({ "renamed": [], "keptFixedPages": [], "replayed": true }));
+    }
+    let value = object_payload(payload);
+    let find = string_value(value.get("find")).ok_or("workspace.redactTagPages: find is required")?;
+    let replacement = string_value(value.get("replacement")).unwrap_or_default();
+    let specs = tag_name_specs(
+        &find,
+        boolean_value(value.get("regex"), false),
+        boolean_value(value.get("wholeWord"), false),
+    )?;
+    let documents = txn.get_or_insert_map("documents");
+    let ids: Vec<String> = documents.keys(&*txn).map(str::to_string).collect();
+    let mut renamed = Vec::new();
+    let mut kept = Vec::new();
+    for id in ids {
+        let Some(title) = tag_page_title(&*txn, &id) else { continue };
+        let Some(next) = redacted_tag_name(&specs, &title, &replacement) else { continue };
+        if is_fixed_tag_page(&id) {
+            kept.push(id);
+            continue;
+        }
+        if let Some(Out::YMap(entry)) = documents.get(&*txn, &id) {
+            // The lock is bypassed here, on purpose and only here.
+            entry.insert(txn, "title", next.as_str());
+        }
+        renamed.push(json!({ "documentId": id, "to": next }));
+    }
+    let result = json!({ "renamed": renamed, "keptFixedPages": kept });
+    super::block_ops::write_ledger_entry(
+        txn,
+        operation_id,
+        super::block_ops::LedgerWriteFields { op: "workspace.redactTagPages", completed_at, payload_hash: None, result: Some(&json!({ "renamed": renamed.len() })) },
+    );
+    Ok(result)
+}
+
+/// The push half of the tag index (Delta's answer (d)): `tagIndex.revision`
+/// in the workspace room rises when any document's tagged blocks change.
+/// Home and an open tag page observe it and read the loopback tag routes
+/// again. The value is epoch milliseconds, kept strictly increasing.
+/// It goes through the operation queue (internal kind
+/// workspace.bumpTagIndex, absent from the loopback scope table): every
+/// workspace write must, or two writers race the room's persist (review 3).
+pub(crate) async fn bump_tag_index_revision(app: &AppHandle, graph_id: &str) -> Result<(), String> {
+    crate::crdt_queue::enqueue_crdt_operation(
+        app.clone(),
+        crate::crdt_queue::EnqueueCrdtOperationInput {
+            kind: "workspace.bumpTagIndex".to_string(),
+            graph_id: graph_id.to_string(),
+            document_id: None,
+            payload: json!({}),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The op body: tagIndex.revision rises to now (epoch ms), or by one.
+fn write_tag_index_revision(txn: &mut TransactionMut<'_>) -> Result<Value, String> {
+    let now = crate::clock::epoch_millis() as f64;
+    let index = txn.get_or_insert_map("tagIndex");
+    let prior = map_number(&*txn, &index, "revision").unwrap_or(0.0);
+    let next = now.max(prior + 1.0);
+    index.insert(txn, "revision", Any::Number(next));
+    Ok(json!({ "revision": next }))
+}
+
 fn folder_exists_in_workspace(doc: &Doc, folder_id: &str) -> bool {
     let txn = doc.transact();
     txn.get_map("folders")
@@ -943,6 +1275,9 @@ pub(super) fn write_workspace_document(
     })?;
     let documents = txn.get_or_insert_map("documents");
     let existed = documents.get(&*txn, &document_id).is_some();
+    if existed {
+        refuse_tag_title_change(&*txn, &document_id, &title)?;
+    }
     let document_map = child_map(&documents, txn, &document_id);
     // `preserveParent` / `preserveOrder` (set by document.write when the
     // caller named no placement) keep an EXISTING entry's parent and order;
@@ -1073,6 +1408,7 @@ pub(super) fn update_workspace_document(
     })?;
     if value.contains_key("title") {
         let title = non_empty_or(string_value(value.get("title")), "Untitled");
+        refuse_tag_title_change(&*txn, document_id, &title)?;
         document_map.insert(txn, "title", title.as_str());
     }
     if value.contains_key("parentId") || value.contains_key("parent_id") {
@@ -1263,6 +1599,13 @@ fn delete_workspace_folder_in_doc(
     {
         return Err("folder is not empty; pass cascade=true to delete children".to_string());
     }
+    // The todo and Done pages outlive a folder delete: they move to the root.
+    for document_id in child_documents.iter().filter(|id| super::tag_chips::is_fixed_tag_page(id)) {
+        if let Some(Out::YMap(entry)) = documents.get(&*txn, document_id) {
+            entry.insert(txn, "parentId", Any::Null);
+        }
+    }
+    child_documents.retain(|id| !super::tag_chips::is_fixed_tag_page(id));
     for document_id in &child_documents {
         documents.remove(txn, document_id);
     }
@@ -2633,10 +2976,24 @@ fn read_wire_previews(graph_dir: &Path, ends: Vec<WireEnd>) -> WirePreviews {
             document_id.clone(),
             record.as_ref().and_then(|record| string_value(record.get("title"))),
         );
+        // The Memory Queue page: a memory's words come from the memory, read
+        // once for the page (see memory_block_snippet).
+        let memories = block_ids
+            .iter()
+            .flatten()
+            .any(|block_id| crate::geist_memory_queue::memory_number(block_id).is_some())
+            .then(|| crate::geist_memory_queue::memory_snippets_for(graph_dir, &document_id))
+            .flatten();
         for block_id in block_ids {
-            let snippet = record
-                .as_ref()
-                .and_then(|record| snippet_from_record(record, block_id.as_deref()));
+            let remembered = memories.as_ref().and_then(|memories| {
+                let number = crate::geist_memory_queue::memory_number(block_id.as_deref()?)?;
+                memories.get(&number).map(|text| js_slice(text, 240))
+            });
+            let snippet = remembered.or_else(|| {
+                record
+                    .as_ref()
+                    .and_then(|record| snippet_from_record(record, block_id.as_deref()))
+            });
             previews.snippets.insert((document_id.clone(), block_id), snippet);
         }
     }
@@ -2824,7 +3181,18 @@ fn lookup_artifact_title<T: ReadTxn>(txn: &T, artifact_id: &str) -> Option<Strin
 /// Port of documentSnippet (native-local-runtime.ts:1964), reading the
 /// document.json record (the runtime's in-memory record cache equivalent).
 fn document_snippet(graph_dir: &Path, document_id: &str, block_id: Option<&str>) -> Option<String> {
+    if let Some(snippet) = memory_block_snippet(graph_dir, document_id, block_id) {
+        return Some(snippet);
+    }
     snippet_from_record(&document_record_json(graph_dir, document_id)?, block_id)
+}
+
+/// A Memory Queue block's words come from the memory itself, not the page:
+/// the page holds only a window of memories (geist_memory_queue.rs).
+fn memory_block_snippet(graph_dir: &Path, document_id: &str, block_id: Option<&str>) -> Option<String> {
+    let number = crate::geist_memory_queue::memory_number(block_id?)?;
+    let memories = crate::geist_memory_queue::memory_snippets_for(graph_dir, document_id)?;
+    Some(js_slice(memories.get(&number)?, 240))
 }
 
 /// The words a wire keeps for one end: the block's first 240 characters, or
@@ -5560,5 +5928,92 @@ mod created_at_healing_tests {
         for order in [None, Some(5.0), Some(NOW + 1.0), Some(f64::NAN)] {
             assert_eq!(healed_created_at(Some(946_713_600_000_000.0), order, NOW), Some(NOW));
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_snippet_tests {
+    use super::*;
+    use crate::geist_memory_anchors::MemoryAnchor;
+    use crate::geist_memory_store::{write_memory_store, LocalMemoryRecord, LocalMemoryStore};
+    use std::collections::BTreeMap;
+
+    fn memory(number: u64, content: &str) -> LocalMemoryRecord {
+        LocalMemoryRecord {
+            anchors: vec![MemoryAnchor {
+                document_id: "doc-target".into(),
+                block_id: None,
+                title_at_creation: "Target".into(),
+            }],
+            number,
+            block_id: format!("source-{number}"),
+            content: content.into(),
+            created_at: "1".into(),
+            last_active: "1".into(),
+            rememberer: None,
+            edited_at: None,
+            edited_by: None,
+        }
+    }
+
+    /// A graph whose Memory Queue page shows only its title: memory 1492 is
+    /// outside the page's window, as most memories are.
+    fn graph_with_queue() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalMemoryStore {
+            schema_version: 1,
+            graph_id: "g".into(),
+            next_number: 1493,
+            memories: BTreeMap::from([("1492".to_string(), memory(1492, "Gamma, the Ledger moved"))]),
+            archives: Vec::new(),
+        };
+        write_memory_store(dir.path(), &store).unwrap();
+        let queue = dir.path().join("documents").join(crate::geist_memory_queue::MEMORY_QUEUE_DOC_ID);
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(
+            queue.join("document.json"),
+            serde_json::to_vec(&json!({
+                "title": "Memory Queue",
+                "blocks": [{ "id": "memory-queue-title", "content": "Memory Queue" }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_recall_wire_keeps_the_memory_words_not_the_page_title() {
+        let dir = graph_with_queue();
+        let queue = crate::geist_memory_queue::MEMORY_QUEUE_DOC_ID;
+        assert_eq!(
+            document_snippet(dir.path(), queue, Some("memory-1492")).as_deref(),
+            Some("1492. Gamma, the Ledger moved")
+        );
+        // Other blocks of the page, and memory-like ids elsewhere, read the page as before.
+        assert_eq!(
+            document_snippet(dir.path(), queue, Some("memory-queue-title")).as_deref(),
+            Some("Memory Queue")
+        );
+        assert_eq!(document_snippet(dir.path(), "doc-other", Some("memory-1492")), None);
+    }
+
+    #[test]
+    fn a_wire_refresh_reads_the_memory_words_too() {
+        let dir = graph_with_queue();
+        let queue = crate::geist_memory_queue::MEMORY_QUEUE_DOC_ID.to_string();
+        let previews = read_wire_previews(
+            dir.path(),
+            vec![(queue.clone(), Some("memory-1492".into())), (queue.clone(), Some("memory-9999".into()))],
+        );
+        assert_eq!(
+            previews.snippets.get(&(queue.clone(), Some("memory-1492".into()))).cloned().flatten().as_deref(),
+            Some("1492. Gamma, the Ledger moved")
+        );
+        // A memory the store no longer has falls back to the page, as before.
+        assert_eq!(
+            previews.snippets.get(&(queue, Some("memory-9999".into()))).cloned().flatten().as_deref(),
+            Some("Memory Queue")
+        );
     }
 }

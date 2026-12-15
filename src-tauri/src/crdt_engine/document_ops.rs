@@ -295,6 +295,28 @@ pub(crate) async fn document_write_classified(
         }
     };
     let title = crate::ids::normalize_title(&title)?;
+    // A tag page keeps its title (tag rework: no renaming). A write that names
+    // the same title, or none, keeps it; a different one is refused here,
+    // before the body is rewritten, so nothing is half-written.
+    let title = {
+        let workspace =
+            super::workspace_ops::workspace_room(app, &graph_id, &graph_dir).await?;
+        let doc_id = document_id.clone();
+        let locked = workspace
+            .with_doc(move |doc| super::workspace_ops::tag_page_title_in_workspace(doc, &doc_id))
+            .await;
+        match locked {
+            Some(locked) => {
+                if str_field(&payload, "title").is_some_and(|named| named.trim() != locked) {
+                    return Err(ApplyOperationError::terminal(
+                        super::tag_chips::TAG_TITLE_LOCKED,
+                    ));
+                }
+                locked
+            }
+            None => title,
+        }
+    };
 
     // Rewrite the room's fragment in one transaction: live collaborators
     // receive the change as a normal sync update.
@@ -309,11 +331,13 @@ pub(crate) async fn document_write_classified(
         registry.get_or_create(&room_key, state_path).await
     }
     .map_err(ApplyOperationError::retryable_after_hot_commit)?;
-    let content_nodes: Vec<Value> = tiptap_json
+    let mut content_nodes: Vec<Value> = tiptap_json
         .get("content")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // A block's tag attributes come from its chips, whoever writes it.
+    content_nodes.iter_mut().for_each(super::tag_chips::derive_tag_attrs_json);
     let comments = payload
         .get("comments")
         .and_then(Value::as_object)

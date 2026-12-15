@@ -452,7 +452,7 @@ mod tests {
             .get("tools")
             .and_then(serde_json::Value::as_array)
             .expect("tools array");
-        assert_eq!(tools.len(), 84, "search joined 2026-12-04");
+        assert_eq!(tools.len(), 87, "memory queue and Song archive windows joined 2026-12-06");
 
         let known_scopes = loopback_scope_keys()
             .into_iter()
@@ -563,7 +563,7 @@ mod tests {
         .expect("desktop tools list serializes");
         let tools = result["tools"].as_array().expect("tools");
 
-        assert_eq!(tools.len(), 84, "search joined 2026-12-04");
+        assert_eq!(tools.len(), 87, "memory queue and Song archive windows joined 2026-12-06");
         assert!(tools.iter().any(|tool| tool["name"] == "read_document"));
         assert!(tools.iter().any(|tool| tool["name"] == "write_document"));
     }
@@ -590,10 +590,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect::<BTreeSet<_>>();
 
-        // 73 since 2026-12-02: find_replace and refresh_wires had no class in
-        // the boundary policy and were kept out of a cell as unclassified;
-        // both are graph-scoped and are listed now.
-        assert_eq!(names.len(), 74, "search joined 2026-12-04");
+        assert_eq!(names.len(), 77, "memory queue and Song archive windows joined 2026-12-06");
         assert!(names.contains("find_replace"));
         assert!(names.contains("refresh_wires"));
         for denied in [

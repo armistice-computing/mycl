@@ -42,7 +42,25 @@ async fn kit(app: &Router, token: &str, name: &str, arguments: Value) -> Result<
     let result = &response["result"];
     assert!(result.get("structuredContent").is_none(), "a kit answers in text only: {name}");
     let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
-    if result["isError"] == true { Err(text) } else { Ok(text) }
+    if result["isError"] == true {
+        // A compact refusal is {"error": ...}; its words are the same as minimal's.
+        return Err(match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(object)) => object.get("error").and_then(Value::as_str).unwrap_or(&text).to_string(),
+            _ => text,
+        });
+    }
+    Ok(text)
+}
+
+/// One compact kit call that succeeds: its JSON answer.
+async fn kj(app: &Router, token: &str, name: &str, arguments: Value) -> Value {
+    let text = kit(app, token, name, arguments).await.unwrap_or_else(|error| panic!("{name} refused: {error}"));
+    serde_json::from_str(&text).unwrap_or_else(|_| panic!("a compact answer is JSON: {name}: {text}"))
+}
+
+/// The block ids of a compact doc_read answer.
+fn json_block_ids(read: &Value) -> Vec<String> {
+    block_ids(read["text"].as_str().unwrap_or_default())
 }
 
 fn block_ids(text: &str) -> Vec<String> {
@@ -68,56 +86,66 @@ async fn the_compact_kit_reads_writes_wires_comments_and_keeps_its_geist() {
     let direct = kit(&app, &key, "read_document", json!({"documentId": "grace"})).await.unwrap_err();
     assert!(direct.starts_with("There is no tool named read_document. The tools are: attune,"), "{direct}");
 
-    let attuned = kit(&app, &key, "attune", json!({})).await.unwrap();
-    assert!(attuned.starts_with("Attuning to this graph...\nGraph \""), "{attuned}");
-    assert!(attuned.contains("4 documents in 1 folders") && attuned.contains("THE SONG") && attuned.ends_with("to follow an idea.)"), "{attuned}");
+    // Compact answers in JSON: named fields, one object (2026-12-10).
+    let attuned = kj(&app, &key, "attune", json!({})).await;
+    assert_eq!(attuned["graph"]["documents"], 4, "{attuned}");
+    assert_eq!(attuned["graph"]["folders"], 1, "{attuned}");
+    assert!(attuned["song"]["verses"].is_array() && attuned["valued"]["passages"].is_array(), "{attuned}");
+    assert!(attuned["next"].as_str().unwrap().ends_with("to follow an idea."), "{attuned}");
 
-    // Browsing: an id is shown only where a title is not enough.
-    let folders = kit(&app, &key, "doc_list", json!({})).await.unwrap();
-    assert!(folders.contains("folder \"essays\" (4 documents)"), "{folders}");
-    let listed = kit(&app, &key, "doc_list", json!({"folder": "essays"})).await.unwrap();
-    assert!(listed.contains("\n\"ON GRACE\"\n") || listed.ends_with("\"ON GRACE\""), "{listed}");
-    assert!(listed.contains("\"THE BEGINNING\" (id begin-a)") && listed.contains("\"THE BEGINNING\" (id begin-b)"), "{listed}");
+    // Browsing: every document with its title and id.
+    let folders = kj(&app, &key, "doc_list", json!({})).await;
+    assert_eq!(folders["folders"][0], json!({"folder": "essays", "documents": 4}), "{folders}");
+    let listed = kj(&app, &key, "doc_list", json!({"folder": "essays"})).await;
+    assert_eq!(listed["in"], "essays", "{listed}");
+    let documents = listed["documents"].as_array().unwrap();
+    assert!(documents.contains(&json!({"document": "ON GRACE", "documentId": "grace"})), "{listed}");
+    assert!(documents.contains(&json!({"document": "THE BEGINNING", "documentId": "begin-b"})), "{listed}");
 
     // Reading, by title in any case, with block ids, pages and an end mark.
-    let grace = kit(&app, &key, "doc_read", json!({"document": "on grace"})).await.unwrap();
-    assert!(grace.starts_with("# ON GRACE (id grace; page 1 of 1; 0 wire links)"), "{grace}");
-    assert!(grace.contains("(End of document.)") && !grace.contains("(Next:"), "{grace}");
-    let grace_blocks = block_ids(&grace);
+    let grace = kj(&app, &key, "doc_read", json!({"document": "on grace"})).await;
+    assert_eq!((grace["document"].as_str(), grace["documentId"].as_str(), grace["page"].as_u64(), grace["pages"].as_u64()), (Some("ON GRACE"), Some("grace"), Some(1), Some(1)), "{grace}");
+    assert_eq!(grace["wireLinks"], json!([]), "{grace}");
+    assert_eq!(grace["next"], "End of document.", "{grace}");
+    let grace_blocks = json_block_ids(&grace);
     assert_eq!(grace_blocks.len(), 2, "{grace}");
-    let habit = kit(&app, &key, "doc_read", json!({"document": "HABIT"})).await.unwrap();
-    assert!(habit.contains("(Next: if this bears on \"ON GRACE\" or another page you read, call wire_link now, and block_comment or value"), "{habit}");
-    let habit_blocks = block_ids(&habit);
+    let habit = kj(&app, &key, "doc_read", json!({"document": "HABIT"})).await;
+    assert!(habit["next"].as_str().unwrap().starts_with("End of document. Next: if this bears on \"ON GRACE\" or another page you read, call wire_link now, and block_comment or value"), "{habit}");
+    let habit_blocks = json_block_ids(&habit);
     assert!(kit(&app, &key, "doc_read", json!({"document": "HABIT", "page": 2})).await.unwrap_err().contains("only 1 page(s)"));
 
     // A title two pages share: refused with the ids until one was shown, then it means that one.
     let (_, fresh) = (0, kit_key(&app, "compact", json!([GRAPH])).await);
     let shared = kit(&app, &fresh, "doc_read", json!({"document": "THE BEGINNING"})).await.unwrap_err();
     assert!(shared.contains("2 documents are titled") && shared.contains("begin-a") && shared.contains("begin-b"), "{shared}");
-    assert!(kit(&app, &fresh, "doc_read", json!({"document": "begin-b"})).await.unwrap().contains("second of two"));
-    assert!(kit(&app, &fresh, "doc_read", json!({"document": "THE BEGINNING"})).await.unwrap().contains("second of two"), "the page last shown is the one meant");
+    assert!(kj(&app, &fresh, "doc_read", json!({"document": "begin-b"})).await["text"].as_str().unwrap().contains("second of two"));
+    assert!(kj(&app, &fresh, "doc_read", json!({"document": "THE BEGINNING"})).await["text"].as_str().unwrap().contains("second of two"), "the page last shown is the one meant");
     let near = kit(&app, &key, "doc_read", json!({"document": "GRACE"})).await.unwrap_err();
     assert_eq!(near, "No document is named exactly \"GRACE\". The closest are: \"ON GRACE\".");
 
     // Search: titles and passages in one answer, and it says when it searched by words only.
-    let found = kit(&app, &key, "search", json!({"query": "gardener tends"})).await.unwrap();
-    assert!(found.contains("PASSAGES\n\"ON GRACE\" [block-"), "{found}");
+    let found = kj(&app, &key, "search", json!({"query": "gardener tends"})).await;
+    let passage = &found["passages"][0];
+    assert_eq!((passage["document"].as_str(), passage["documentId"].as_str()), (Some("ON GRACE"), Some("grace")), "{found}");
+    assert!(passage["block"].as_str().unwrap().starts_with("block-") && passage["text"].as_str().unwrap().contains("gardener"), "{found}");
+    assert!(found["next"].as_str().unwrap().starts_with("To read one: doc_read with its document title"), "{found}");
     assert!(kit(&app, &key, "search", json!({"q": "x"})).await.unwrap_err().starts_with("search was not run (missing: query; not a parameter: q)"));
 
     // Writing: a new page, more at its end, a few words changed.
-    let wrote = kit(&app, &key, "doc_write", json!({"title": "Reading notes", "content": "# First\n\nGrace and habit are one road.", "folder": "essays"})).await.unwrap();
-    assert_eq!(wrote, "Created \"Reading notes\". Next: wire_link it to the pages it is about.");
-    assert_eq!(kit(&app, &key, "doc_append", json!({"document": "Reading notes", "content": "A second thought."})).await.unwrap(), "Added to the end of \"Reading notes\".");
-    assert_eq!(kit(&app, &key, "doc_replace_text", json!({"document": "Reading notes", "find": "one road", "replace": "two names for one road"})).await.unwrap(), "Replaced 1 place(s) in \"Reading notes\".");
+    // A message answer: what was done, and the step after it.
+    let wrote = kj(&app, &key, "doc_write", json!({"title": "Reading notes", "content": "# First\n\nGrace and habit are one road.", "folder": "essays"})).await;
+    assert_eq!(wrote, json!({"ok": true, "message": "Created \"Reading notes\".", "next": "wire_link it to the pages it is about."}));
+    assert_eq!(kj(&app, &key, "doc_append", json!({"document": "Reading notes", "content": "A second thought."})).await, json!({"ok": true, "message": "Added to the end of \"Reading notes\"."}));
+    assert_eq!(kj(&app, &key, "doc_replace_text", json!({"document": "Reading notes", "find": "one road", "replace": "two names for one road"})).await["message"], "Replaced 1 place(s) in \"Reading notes\".");
     assert!(kit(&app, &key, "doc_replace_text", json!({"document": "Reading notes", "find": "not in it", "replace": "x"})).await.unwrap_err().contains("was not found"));
-    let notes = kit(&app, &key, "doc_read", json!({"document": "Reading notes"})).await.unwrap();
+    let notes = kj(&app, &key, "doc_read", json!({"document": "Reading notes"})).await["text"].as_str().unwrap().to_string();
     assert!(notes.contains("two names for one road") && notes.contains("A second thought."), "{notes}");
-    let again = kit(&app, &key, "doc_write", json!({"title": "reading NOTES", "content": "Replaced whole."})).await.unwrap();
+    let again = kj(&app, &key, "doc_write", json!({"title": "reading NOTES", "content": "Replaced whole."})).await["message"].as_str().unwrap().to_string();
     assert!(again.starts_with("Replaced \"reading NOTES\".") && again.ends_with("The whole text was replaced."), "{again}");
     assert!(kit(&app, &key, "doc_write", json!({"title": "THE BEGINNING", "content": "x"})).await.unwrap_err().contains("nothing was written"));
 
     // Wiring: whole documents, then two blocks; an unknown kind and an unknown block are refused in plain words.
-    assert_eq!(kit(&app, &key, "wire_link", json!({"from_document": "ON GRACE", "to_document": "HABIT", "kind": "intensifiesWith"})).await.unwrap(), "Wired \"ON GRACE\" intensifiesWith \"HABIT\".");
+    assert_eq!(kj(&app, &key, "wire_link", json!({"from_document": "ON GRACE", "to_document": "HABIT", "kind": "intensifiesWith"})).await["message"], "Wired \"ON GRACE\" intensifiesWith \"HABIT\".");
     kit(&app, &key, "wire_link", json!({"from_document": "HABIT", "to_document": "ON GRACE", "kind": "grounds", "from_block": habit_blocks[1], "to_block": grace_blocks[1]})).await.unwrap();
     let kind = kit(&app, &key, "wire_link", json!({"from_document": "HABIT", "to_document": "ON GRACE", "kind": "explains"})).await.unwrap_err();
     assert!(kind.starts_with("\"explains\" is not a kind of wire, and no wire was made. Choose one of: grounds,") && kind.ends_with("If none fits, use relatedTo."), "{kind}");
@@ -127,44 +155,64 @@ async fn the_compact_kit_reads_writes_wires_comments_and_keeps_its_geist() {
     assert!(kit(&app, &key, "wire_link", json!({"from_document": "HABIT", "to_document": "ON GRACE", "kind": "qualifies", "from_block": "HABIT", "to_block": "grace"})).await.is_ok());
     let missing = kit(&app, &key, "wire_link", json!({"from_document": "HABIT", "to_document": "ON GRACE", "kind": "supports", "from_block": "block-00000000"})).await.unwrap_err();
     assert!(missing.starts_with("\"HABIT\" has no block block-00000000."), "{missing}");
-    let wired = kit(&app, &key, "doc_read", json!({"document": "ON GRACE"})).await.unwrap();
-    assert!(wired.contains("4 wire links") && wired.contains("WIRE LINKS OF THIS DOCUMENT") && wired.contains("this intensifiesWith \"HABIT\""), "{wired}");
+    let wired = kj(&app, &key, "doc_read", json!({"document": "ON GRACE"})).await;
+    let links = wired["wireLinks"].as_array().unwrap();
+    assert_eq!(links.len(), 4, "{wired}");
+    assert!(links.iter().any(|link| link["direction"] == "out" && link["kind"] == "intensifiesWith" && link["other"] == "HABIT" && link["otherId"] == "habit"), "{wired}");
     let wires = call(&app, OWNER_TOKEN, "get_wires", json!({"graphId": GRAPH, "documentId": "grace"})).await;
     assert_eq!(wires["count"], 4, "the wires are real wires: {wires}");
 
     // Comment, value, notes, Song, Diary.
-    assert!(kit(&app, &key, "block_comment", json!({"document": "ON GRACE", "block": grace_blocks[0], "text": "Is weather the right word?"})).await.unwrap().starts_with("Commented on block-"));
-    assert!(kit(&app, &key, "value", json!({"document": "ON GRACE", "block": grace_blocks[1], "importance": 4, "valence": 2})).await.unwrap().starts_with("Valued block-"));
-    assert!(kit(&app, &key, "important_blocks", json!({})).await.unwrap().contains("\"ON GRACE\" [block-"));
-    assert!(kit(&app, &key, "remember", json!({"text": "Read grace and habit; wire the reading notes next."})).await.unwrap().starts_with("Saved as note "));
-    assert!(kit(&app, &key, "recall", json!({})).await.unwrap().contains("wire the reading notes next"));
+    let message = |answer: Value| answer["message"].as_str().unwrap_or_default().to_string();
+    assert!(message(kj(&app, &key, "block_comment", json!({"document": "ON GRACE", "block": grace_blocks[0], "text": "Is weather the right word?"})).await).starts_with("Commented on block-"));
+    assert!(message(kj(&app, &key, "value", json!({"document": "ON GRACE", "block": grace_blocks[1], "importance": 4, "valence": 2})).await).starts_with("Valued block-"));
+    let valued = kj(&app, &key, "important_blocks", json!({})).await;
+    assert!(valued["passages"].as_array().unwrap().iter().any(|passage| passage["document"] == "ON GRACE" && passage["block"] == grace_blocks[1].as_str()), "{valued}");
+    // A limit: 5 unless asked, at most 15, and 0 is refused.
+    assert!(message(kj(&app, &key, "value", json!({"document": "ON GRACE", "block": grace_blocks[0], "importance": 3})).await).starts_with("Valued block-"));
+    let count = |answer: Value| answer["passages"].as_array().map(Vec::len).unwrap_or(0);
+    assert_eq!(count(kj(&app, &key, "important_blocks", json!({})).await), 5, "the fixture values more than 5 blocks");
+    assert!(count(kj(&app, &key, "important_blocks", json!({"limit": 15})).await) > 5);
+    assert_eq!(count(kj(&app, &key, "important_blocks", json!({"limit": 1})).await), 1);
+    let capped = kj(&app, &key, "important_blocks", json!({"limit": 99})).await;
+    assert_eq!(capped["note"], "The most it lists at once is 15.", "{capped}");
+    assert!(kit(&app, &key, "important_blocks", json!({"limit": 0})).await.unwrap_err().starts_with("important_blocks was not run (limit 0"));
+    assert!(message(kj(&app, &key, "remember", json!({"text": "Read grace and habit; wire the reading notes next."})).await).starts_with("Saved as note "));
+    let recalled = kj(&app, &key, "recall", json!({})).await;
+    assert!(recalled["notes"].as_array().unwrap().iter().any(|note| note["text"].as_str().unwrap().contains("wire the reading notes next") && note["number"].is_u64()), "{recalled}");
 
     // How many notes recall shows: the profile's default (compact 6, minimal 4).
     for n in 0..8 {
         call(&app, OWNER_TOKEN, "remember", json!({"graphId": GRAPH, "content": format!("counted note {n}")})).await;
     }
     let shown = |text: &str| text.lines().filter(|line| line.contains("counted note")).count();
-    assert_eq!(shown(&kit(&app, &key, "recall", json!({})).await.unwrap()), 6);
+    let compact_notes = kj(&app, &key, "recall", json!({})).await;
+    assert_eq!(compact_notes["notes"].as_array().unwrap().iter().filter(|note| note["text"].as_str().unwrap().contains("counted note")).count(), 6);
     let small = kit_key(&app, "minimal", json!([GRAPH])).await;
     assert_eq!(shown(&kit(&app, &small, "recall", json!({})).await.unwrap()), 4);
 
     // The digest: the look before the read, in plain text.
     call(&app, OWNER_TOKEN, "remember", json!({"graphId": GRAPH, "content": "Grace and weather belong together.", "anchors": [{"documentId": "grace"}]})).await;
-    let digest = kit(&app, &key, "doc_digest", json!({"document": "on grace"})).await.unwrap();
-    assert!(digest.starts_with("# ON GRACE (id grace)\nIn folder essays. 20 words in 2 blocks; about 1 doc_read page."), "{digest}");
-    assert!(digest.contains("\nTEXT\nGrace is not earned.\nIt arrives the way weather arrives"), "a short page comes whole: {digest}");
-    assert!(digest.contains("WIRE LINKS (4: ") && digest.contains("intensifiesWith 1 out, 0 in"), "four wires come as counts: {digest}");
-    assert!(digest.contains(&format!("VALUED\n[{}] importance ", grace_blocks[1])) && digest.contains(": It arrives"), "{digest}");
-    let changed = digest.lines().nth(1).unwrap().split(" Changed ").nth(1).unwrap();
-    assert!(changed.len() > 10 && changed.as_bytes()[4] == b'-' && changed.ends_with(" by kit-compact."), "a date, not a stored number: {digest}");
-    assert!(digest.contains("1 comment(s), 1 open.") && digest.contains("NOTES ABOUT THIS DOCUMENT (1)\n#"), "{digest}");
+    let digest = kj(&app, &key, "doc_digest", json!({"document": "on grace"})).await;
+    assert_eq!((digest["document"].as_str(), digest["documentId"].as_str(), digest["folder"].as_str()), (Some("ON GRACE"), Some("grace"), Some("essays")), "{digest}");
+    assert_eq!((digest["words"].as_u64(), digest["blocks"].as_u64(), digest["pages"].as_u64()), (Some(20), Some(2), Some(1)), "{digest}");
+    assert!(digest["opens"].as_str().unwrap().starts_with("Grace is not earned.\nIt arrives the way weather arrives") && digest.get("ends").is_none(), "a short page comes whole: {digest}");
+    assert_eq!(digest["wireLinks"]["total"], 5, "five wires come as counts: {digest}");
+    assert_eq!(digest["wireLinks"]["byKind"]["intensifiesWith"]["outgoing"], 1, "{digest}");
+    assert_eq!(digest["wireLinks"]["byKind"]["recalls"]["incoming"], 1, "{digest}");
+    assert_eq!(digest["valued"][0]["block"], grace_blocks[1].as_str(), "{digest}");
+    assert!(digest["valued"][0]["text"].as_str().unwrap().starts_with("It arrives"), "{digest}");
+    let changed = digest["changed"].as_str().unwrap();
+    assert!(changed.len() == 10 && changed.as_bytes()[4] == b'-' && digest["changedBy"] == "kit-compact", "a date, not a stored number: {digest}");
+    assert_eq!(digest["comments"], json!({"count": 1, "open": 1}), "{digest}");
+    assert_eq!(digest["notes"].as_array().map(Vec::len), Some(1), "{digest}");
 
     // The full tool: each field once; the storage details only for the owner
     // and developer keys; memories on unless the key may not recall.
     let full = call(&app, OWNER_TOKEN, "document_digest", json!({"graphId": GRAPH, "documentId": "grace"})).await;
     assert_eq!(full["documentId"], "grace");
     assert_eq!(full["size"]["blocks"], 2);
-    assert_eq!(full["wires"]["total"], 4);
+    assert_eq!(full["wires"]["total"], 5);
     assert_eq!(full["comments"], json!({"count": 1, "open": 1}));
     assert_eq!(full["memories"]["total"], 1);
     assert!(full["developer"]["rdfSubject"].is_string(), "{full}");
@@ -211,8 +259,8 @@ async fn the_compact_kit_reads_writes_wires_comments_and_keeps_its_geist() {
     let (no_memory, _) = kit_key_with(&app, "compact", json!({"scopes": reading})).await.unwrap();
     let response = rpc(&app, &no_memory, "tools/list", json!({})).await;
     assert!(response["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "doc_digest"), "{response}");
-    let plain = kit(&app, &no_memory, "doc_digest", json!({"document": "on grace"})).await.unwrap();
-    assert!(plain.starts_with("# ON GRACE") && !plain.contains("NOTES ABOUT"), "given without memories, not refused: {plain}");
+    let plain = kj(&app, &no_memory, "doc_digest", json!({"document": "on grace"})).await;
+    assert!(plain["document"] == "ON GRACE" && plain.get("notes").is_none(), "given without memories, not refused: {plain}");
     // The same key through the full tool, with includeMemories null: the default for this key, which is none.
     let mut reading_full = reading.clone();
     reading_full.extend(["mcp.tools.read", "mcp.tools.call"]);
@@ -227,21 +275,23 @@ async fn the_compact_kit_reads_writes_wires_comments_and_keeps_its_geist() {
     let nulled = &nulled["result"]["structuredContent"];
     assert_eq!(nulled["documentId"], "grace", "{nulled}");
     assert!(nulled.get("memories").is_none(), "null does not open the memories: {nulled}");
-    assert_eq!(kit(&app, &key, "recall", json!({"query": "zebra"})).await.unwrap(), "No note holds \"zebra\".");
+    assert_eq!(kj(&app, &key, "recall", json!({"query": "zebra"})).await, json!({"notes": [], "message": "No note holds \"zebra\"."}));
     let verse = "The ground was there before the rain.\nI learned its name by walking.";
-    assert_eq!(kit(&app, &key, "sing", json!({"verse": verse})).await.unwrap(), "Sung: 2 lines in 1 stanza(s).");
+    assert_eq!(kj(&app, &key, "sing", json!({"verse": verse})).await["message"], "Sung: 2 lines in 1 stanza(s).");
     assert!(kit(&app, &key, "sing", json!({"verse": verse})).await.unwrap_err().contains("already the newest verse"));
-    assert!(kit(&app, &key, "music", json!({})).await.unwrap().contains("I learned its name by walking."));
-    assert_eq!(kit(&app, &key, "diary_write", json!({"entry": "I read two pages and wired them. Next: the beginning."})).await.unwrap(), "Diary entry written.");
+    assert!(kj(&app, &key, "music", json!({})).await["verses"][0].as_str().unwrap().contains("I learned its name by walking."));
+    assert_eq!(kj(&app, &key, "diary_write", json!({"entry": "I read two pages and wired them. Next: the beginning."})).await["message"], "Diary entry written.");
     assert!(kit(&app, &key, "diary_write", json!({"entry": "One. Two. Three. Four. Five."})).await.unwrap_err().starts_with("An entry is at most four sentences"));
-    let attuned = kit(&app, &key, "attune", json!({})).await.unwrap();
-    assert!(attuned.contains("YOUR DIARY") && attuned.contains("Next: the beginning.") && attuned.contains("WHAT YOU WERE THINKING ABOUT") && attuned.contains("WHAT YOU VALUE MOST"), "{attuned}");
+    let attuned = kj(&app, &key, "attune", json!({})).await;
+    assert!(attuned["diary"]["entries"][0]["text"].as_str().unwrap().ends_with("Next: the beginning."), "{attuned}");
+    assert!(attuned["notes"]["entries"].as_array().is_some_and(|notes| !notes.is_empty()) && attuned["valued"]["passages"].as_array().is_some_and(|valued| !valued.is_empty()), "{attuned}");
 
     // Organizing.
-    assert_eq!(kit(&app, &key, "folder_create", json!({"name": "mine"})).await.unwrap(), "Created folder \"mine\".");
-    assert_eq!(kit(&app, &key, "doc_move", json!({"document": "reading NOTES", "folder": "mine"})).await.unwrap(), "Moved \"reading NOTES\" into \"mine\".");
-    assert_eq!(kit(&app, &key, "doc_rename", json!({"document": "reading NOTES", "new_title": "Notes on grace"})).await.unwrap(), "Renamed \"reading NOTES\" to \"Notes on grace\".");
-    assert_eq!(kit(&app, &key, "doc_delete", json!({"document": "Notes on grace"})).await.unwrap(), "Deleted \"Notes on grace\".");
+    let said = |answer: Value| answer["message"].as_str().unwrap_or_default().to_string();
+    assert_eq!(said(kj(&app, &key, "folder_create", json!({"name": "mine"})).await), "Created folder \"mine\".");
+    assert_eq!(said(kj(&app, &key, "doc_move", json!({"document": "reading NOTES", "folder": "mine"})).await), "Moved \"reading NOTES\" into \"mine\".");
+    assert_eq!(said(kj(&app, &key, "doc_rename", json!({"document": "reading NOTES", "new_title": "Notes on grace"})).await), "Renamed \"reading NOTES\" to \"Notes on grace\".");
+    assert_eq!(said(kj(&app, &key, "doc_delete", json!({"document": "Notes on grace"})).await), "Deleted \"Notes on grace\".");
     assert!(kit(&app, &key, "doc_read", json!({"document": "Notes on grace"})).await.is_err());
     assert!(kit(&app, &key, "doc_move", json!({"document": "HABIT", "folder": "nowhere"})).await.unwrap_err().contains("The folders are: "));
 }
@@ -285,7 +335,7 @@ async fn a_kit_changes_nothing_on_a_wrong_value_or_an_unclear_name() {
     assert!(kit(&app, &key, "doc_read", json!({"document": "THE BEGINNING"})).await.unwrap_err().contains("2 documents are titled"));
     // After one was read, a read by title means that one, and a change by title is still refused.
     kit(&app, &key, "doc_read", json!({"document": "begin-b"})).await.unwrap();
-    assert!(kit(&app, &key, "doc_read", json!({"document": "THE BEGINNING"})).await.unwrap().contains("second of two"));
+    assert!(kj(&app, &key, "doc_read", json!({"document": "THE BEGINNING"})).await["text"].as_str().unwrap().contains("second of two"));
     let (first, second) = (text_of(&app, "begin-a").await, text_of(&app, "begin-b").await);
     for (tool, arguments) in [
         ("doc_delete", json!({"document": "THE BEGINNING"})),
@@ -306,8 +356,8 @@ async fn a_kit_changes_nothing_on_a_wrong_value_or_an_unclear_name() {
     for id in ["begin-a", "begin-b"] {
         assert_eq!(call(&app, OWNER_TOKEN, "get_wires", json!({"graphId": GRAPH, "documentId": id})).await["count"], 0, "no wire was made to {id}");
     }
-    assert_eq!(kit(&app, &key, "wire_link", json!({"from_document": "begin-b", "to_document": "HABIT", "kind": "supports"})).await.unwrap(), "Wired \"THE BEGINNING\" supports \"HABIT\".");
-    assert_eq!(kit(&app, &key, "doc_delete", json!({"document": "begin-a"})).await.unwrap(), "Deleted \"THE BEGINNING\".");
+    assert_eq!(kj(&app, &key, "wire_link", json!({"from_document": "begin-b", "to_document": "HABIT", "kind": "supports"})).await["message"], "Wired \"THE BEGINNING\" supports \"HABIT\".");
+    assert_eq!(kj(&app, &key, "doc_delete", json!({"document": "begin-a"})).await["message"], "Deleted \"THE BEGINNING\".");
     assert!(text_of(&app, "begin-b").await.contains("second of two"), "the other page is still there");
 
     // A change by title sees a page another writer made a moment ago.
@@ -320,8 +370,8 @@ async fn a_kit_changes_nothing_on_a_wrong_value_or_an_unclear_name() {
 
     // A new page gets a whole random id, and is never written over a page that is there.
     kit(&app, &key, "doc_write", json!({"title": "Notes", "content": "One."})).await.unwrap();
-    let notes = kit(&app, &key, "doc_read", json!({"document": "Notes"})).await.unwrap();
-    let id = notes.strip_prefix("# Notes (id ").and_then(|rest| rest.split_once(';')).map(|(id, _)| id.to_string()).unwrap();
+    let notes = kj(&app, &key, "doc_read", json!({"document": "Notes"})).await;
+    let id = notes["documentId"].as_str().unwrap().to_string();
     let suffix = id.strip_prefix("notes-").unwrap();
     assert!(suffix.len() == 32 && suffix.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
 
@@ -331,7 +381,7 @@ async fn a_kit_changes_nothing_on_a_wrong_value_or_an_unclear_name() {
     assert!(refused.contains("2 folders are named \"essays\"") && refused.contains("f-essays, f-essays-2") || refused.contains("f-essays-2, f-essays"), "{refused}");
     assert!(kit(&app, &key, "doc_write", json!({"title": "Stray", "content": "x", "folder": "essays"})).await.is_err());
     assert!(kit(&app, &key, "folder_create", json!({"name": "Essays"})).await.unwrap_err().contains("is already there"));
-    assert_eq!(kit(&app, &key, "doc_move", json!({"document": "Notes", "folder": "f-essays-2"})).await.unwrap(), "Moved \"Notes\" into \"essays\".");
+    assert_eq!(kj(&app, &key, "doc_move", json!({"document": "Notes", "folder": "f-essays-2"})).await["message"], "Moved \"Notes\" into \"essays\".");
 }
 
 #[tokio::test]
@@ -343,16 +393,18 @@ async fn a_long_page_is_read_in_pages_of_whole_blocks_and_ends_once() {
     let long: String = (0..70).map(|n| format!("Paragraph {n}. {}", "The path is worn by walking. ".repeat(10))).collect::<Vec<_>>().join("\n\n");
     call(&app, OWNER_TOKEN, "write_document", json!({"graphId": GRAPH, "documentId": "long", "title": "LONG", "content": long, "format": "markdown"})).await;
 
-    let first = kit(&app, &key, "doc_read", json!({"document": "LONG"})).await.unwrap();
-    let pages: usize = first.split_once("page 1 of ").and_then(|(_, rest)| rest.split_once(';')).unwrap().0.parse().unwrap();
+    let first = kj(&app, &key, "doc_read", json!({"document": "LONG"})).await;
+    let pages = first["pages"].as_u64().unwrap() as usize;
     assert!(pages >= 3, "{pages}");
-    let mut ids = block_ids(&first);
+    assert_eq!(first["next"], "To read on: doc_read with document \"LONG\" and page 2.", "{first}");
+    let mut ids = json_block_ids(&first);
     for page in 2..=pages {
-        let read = kit(&app, &key, "doc_read", json!({"document": "LONG", "page": page})).await.unwrap();
-        assert!(read.starts_with(&format!("# LONG (id long; page {page} of {pages};")), "{read}");
-        assert_eq!(read.contains("(End of document.)"), page == pages, "only the last page says it is the end");
-        assert!(read.chars().count() < 8000, "a page stays a page");
-        ids.extend(block_ids(&read));
+        let read = kj(&app, &key, "doc_read", json!({"document": "LONG", "page": page})).await;
+        assert_eq!((read["page"].as_u64(), read["pages"].as_u64()), (Some(page as u64), Some(pages as u64)), "{read}");
+        assert_eq!(read["next"] == "End of document.", page == pages, "only the last page says it is the end");
+        assert_eq!(read["next"].as_str().unwrap().ends_with(&format!("and page {}.", page + 1)), page < pages, "every page but the last names the next call");
+        assert!(read.to_string().chars().count() < 8000, "a page stays a page");
+        ids.extend(json_block_ids(&read));
     }
     assert_eq!(ids.len(), 70, "every block is on one page");
     assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 70, "and on one page only");
@@ -360,8 +412,8 @@ async fn a_long_page_is_read_in_pages_of_whole_blocks_and_ends_once() {
 
     // The pages are laid out again when the page has changed.
     kit(&app, &key, "doc_append", json!({"document": "LONG", "content": "The very last paragraph."})).await.unwrap();
-    let last = kit(&app, &key, "doc_read", json!({"document": "LONG", "page": pages})).await.unwrap();
-    assert!(last.contains("The very last paragraph.") && last.contains("(End of document.)"), "{last}");
+    let last = kj(&app, &key, "doc_read", json!({"document": "LONG", "page": pages})).await;
+    assert!(last["text"].as_str().unwrap().contains("The very last paragraph.") && last["next"] == "End of document.", "{last}");
 }
 
 #[tokio::test]
@@ -377,7 +429,7 @@ async fn the_minimal_kit_is_ten_tools_with_no_block_ids() {
     let attuned = kit(&app, &key, "attune", json!({})).await.unwrap();
     assert!(attuned.contains("WHAT IS HERE (folders)\nessays") && !attuned.contains("YOUR DIARY") && !attuned.contains("VALUE MOST"), "{attuned}");
     let grace = kit(&app, &key, "doc_read", json!({"document": "ON GRACE"})).await.unwrap();
-    assert!(grace.starts_with("# ON GRACE (id grace; page 1 of 1; 0 wire links)") && !grace.contains("[block-"), "{grace}");
+    assert!(grace.starts_with("# ON GRACE (id grace; page 1 of 1; no wire links)") && !grace.contains("[block-"), "{grace}");
     let habit = kit(&app, &key, "doc_read", json!({"document": "HABIT"})).await.unwrap();
     assert!(habit.ends_with("(Next: if this bears on \"ON GRACE\" or another page you read, call wire_link now.)"), "{habit}");
     let found = kit(&app, &key, "search", json!({"query": "path worn by walking"})).await.unwrap();
@@ -527,7 +579,7 @@ async fn a_kit_key_is_shown_and_may_use_only_what_its_level_allows() {
     for absent in ["wire_link", "sing a verse", "doc_append", "doc_write", "diary_write", "-> remember", "delete"] {
         assert!(!welcome.contains(absent), "a read-only key is not told of {absent}: {welcome}");
     }
-    assert!(kit(&app, &read, "attune", json!({})).await.unwrap().starts_with("Attuning to this graph..."));
+    assert!(kj(&app, &read, "attune", json!({})).await["graph"]["documents"].is_u64());
     assert!(kit(&app, &read, "doc_read", json!({"document": "HABIT"})).await.unwrap().contains("path worn by walking"));
     let habit = text_of(&app, "habit").await;
     for (tool, arguments) in [
@@ -618,8 +670,8 @@ async fn each_level_can_do_what_it_is_shown_and_a_custom_key_is_told_the_truth()
 
     // Read and write: every writing tool it is shown works.
     let (write, _) = kit_key_with(&app, "compact", json!({"kitAccess": "write"})).await.unwrap();
-    let habit = kit(&app, &write, "doc_read", json!({"document": "HABIT"})).await.unwrap();
-    let block = block_ids(&habit)[1].clone();
+    let habit = kj(&app, &write, "doc_read", json!({"document": "HABIT"})).await;
+    let block = json_block_ids(&habit)[1].clone();
     for (tool, arguments) in [
         ("wire_link", json!({"from_document": "HABIT", "to_document": "ON GRACE", "kind": "supports"})),
         ("block_comment", json!({"document": "HABIT", "block": block, "text": "Worn by whom?"})),
@@ -640,7 +692,7 @@ async fn each_level_can_do_what_it_is_shown_and_a_custom_key_is_told_the_truth()
 
     // The fullest compact key deletes a page; the fullest minimal key writes one.
     let (full, _) = kit_key_with(&app, "compact", json!({})).await.unwrap();
-    assert_eq!(kit(&app, &full, "doc_delete", json!({"document": "A new page"})).await.unwrap(), "Deleted \"A new page\".");
+    assert_eq!(kj(&app, &full, "doc_delete", json!({"document": "A new page"})).await["message"], "Deleted \"A new page\".");
     let (small, _) = kit_key_with(&app, "minimal", json!({})).await.unwrap();
     assert!(kit(&app, &small, "doc_write", json!({"title": "By the smallest", "content": "x"})).await.is_ok());
 

@@ -6,7 +6,9 @@ use crate::{
         hosted_document_snapshot_list_response, hosted_document_snapshot_text_response,
     },
     loopback_document_inputs::ManualSnapshotRequest,
-    loopback_http::{loopback_error, require_loopback_scope},
+    loopback_http::{
+        loopback_error, require_loopback_memory_read_for_document, require_loopback_scope,
+    },
     loopback_state::LoopbackState,
 };
 use axum::{
@@ -84,6 +86,9 @@ pub(super) async fn loopback_hosted_document_snapshot_html(
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.history.read") {
         return response;
     }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &doc_id) {
+        return response;
+    }
     match hosted_document_snapshot_html_response(&state.app, &graph_id, &doc_id, &snapshot_id) {
         Ok(response) => response,
         Err(error) if error.contains("not found") => loopback_error(StatusCode::NOT_FOUND, &error),
@@ -97,6 +102,9 @@ pub(super) async fn loopback_hosted_document_snapshot_text(
     AxumPath((graph_id, doc_id, snapshot_id)): AxumPath<(String, String, String)>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.history.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &doc_id) {
         return response;
     }
     match hosted_document_snapshot_text_response(&state.app, &graph_id, &doc_id, &snapshot_id) {

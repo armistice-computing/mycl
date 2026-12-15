@@ -32,6 +32,10 @@ pub(super) async fn mcp_local_delete(
             if ids.is_empty() {
                 return Err("document_id or document_ids is required".to_string());
             }
+            // Refuse the whole batch before deleting any of it.
+            if ids.iter().any(|id| crate::crdt_engine::tag_chips::is_fixed_tag_page(id)) {
+                return Err(crate::crdt_engine::tag_chips::FIXED_TAG_PAGE_KEPT.to_string());
+            }
             let mut deleted = Vec::new();
             for document_id in ids {
                 let value = enqueue_crdt_operation(

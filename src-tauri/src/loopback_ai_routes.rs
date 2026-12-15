@@ -5,7 +5,8 @@ use crate::{
         RematerializeGraphInput,
     },
     loopback_http::{
-        loopback_error, loopback_result, require_loopback_scope, require_loopback_scopes,
+        loopback_error, loopback_result, loopback_token_has_scope, require_loopback_scope,
+        require_loopback_scopes,
     },
     loopback_semantic_routes::loopback_semantic_router,
     loopback_state::LoopbackState,
@@ -41,9 +42,13 @@ pub(super) async fn loopback_hosted_semantic_search(
     if let Err(response) = require_loopback_scope(&headers, &state, "search.semantic.read") {
         return response;
     }
+    let memory_read = match loopback_token_has_scope(&headers, &state, "memory.read") {
+        Ok(has_scope) => has_scope,
+        Err(response) => return response,
+    };
     loopback_result(
         crate::search_executor::run(move || {
-            hosted_semantic_search_response(state.app.clone(), &input)
+            hosted_semantic_search_response(state.app.clone(), &input, memory_read)
         })
         .await,
     )
@@ -57,9 +62,13 @@ pub(super) async fn loopback_hosted_block_search(
     if let Err(response) = require_loopback_scope(&headers, &state, "search.lexical.read") {
         return response;
     }
+    let memory_read = match loopback_token_has_scope(&headers, &state, "memory.read") {
+        Ok(has_scope) => has_scope,
+        Err(response) => return response,
+    };
     loopback_result(
         crate::search_executor::run(move || {
-            hosted_block_search_response(state.app.clone(), &input, "lexical")
+            hosted_block_search_response(state.app.clone(), &input, "lexical", memory_read)
         })
         .await,
     )
@@ -77,9 +86,13 @@ pub(super) async fn loopback_hosted_hybrid_search(
     ) {
         return response;
     }
+    let memory_read = match loopback_token_has_scope(&headers, &state, "memory.read") {
+        Ok(has_scope) => has_scope,
+        Err(response) => return response,
+    };
     loopback_result(
         crate::search_executor::run(move || {
-            hosted_block_search_response(state.app.clone(), &input, "hybrid")
+            hosted_block_search_response(state.app.clone(), &input, "hybrid", memory_read)
         })
         .await,
     )

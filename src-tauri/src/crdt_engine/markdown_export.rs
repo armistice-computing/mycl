@@ -546,7 +546,11 @@ fn render_inline_atom(
             },
             _ => "[[Untitled]]".to_string(),
         },
-        "tagChip" => format!("#{}", attr_str(node, "name").unwrap_or("")),
+        "tagChip" => super::tag_chips::tag_chip_text(
+            attr_str(node, "name"),
+            attr_str(node, "tagId"),
+            attr_str(node, "date"),
+        ),
         "mathInline" => {
             let latex = attr_str(node, "latex")
                 .map(str::to_string)

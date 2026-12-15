@@ -1,7 +1,7 @@
 use crate::{
     crdt_projection_flush::flush_graph_projection_phase,
     crdt_queue::{enqueue_crdt_operation_outcome, EnqueueCrdtOperationInput},
-    loopback_http::{loopback_error, loopback_result, require_loopback_scope},
+    loopback_http::{loopback_error, loopback_result, loopback_token_has_scope, require_loopback_scope},
     loopback_state::LoopbackState,
     wire_projection_service::{
         hosted_wire_bundle, hosted_wire_predicates, hosted_wired_blocks, hosted_wires_for_document,
@@ -173,11 +173,16 @@ pub(super) async fn loopback_hosted_outgoing_wires(
     if let Err(response) = require_loopback_scope(&headers, &state, "wires.read") {
         return response;
     }
+    let memory_read = match loopback_token_has_scope(&headers, &state, "memory.read") {
+        Ok(has_scope) => has_scope,
+        Err(response) => return response,
+    };
     loopback_result(hosted_wires_for_document(
         state.app.clone(),
         &graph_id,
         &document_id,
         "outgoing",
+        memory_read,
     ))
 }
 
@@ -189,11 +194,16 @@ pub(super) async fn loopback_hosted_incoming_wires(
     if let Err(response) = require_loopback_scope(&headers, &state, "wires.read") {
         return response;
     }
+    let memory_read = match loopback_token_has_scope(&headers, &state, "memory.read") {
+        Ok(has_scope) => has_scope,
+        Err(response) => return response,
+    };
     loopback_result(hosted_wires_for_document(
         state.app.clone(),
         &graph_id,
         &document_id,
         "incoming",
+        memory_read,
     ))
 }
 
@@ -205,10 +215,15 @@ pub(super) async fn loopback_hosted_wire_bundle(
     if let Err(response) = require_loopback_scope(&headers, &state, "wires.read") {
         return response;
     }
+    let memory_read = match loopback_token_has_scope(&headers, &state, "memory.read") {
+        Ok(has_scope) => has_scope,
+        Err(response) => return response,
+    };
     loopback_result(hosted_wire_bundle(
         state.app.clone(),
         &graph_id,
         &document_id,
+        memory_read,
     ))
 }
 
@@ -235,7 +250,7 @@ pub(super) async fn loopback_hosted_has_incoming_wires(
         return response;
     }
     loopback_result(
-        hosted_wires_for_document(state.app.clone(), &graph_id, &document_id, "incoming")
+        hosted_wires_for_document(state.app.clone(), &graph_id, &document_id, "incoming", true)
             .map(|wires| !wires.as_array().map(Vec::is_empty).unwrap_or(true)),
     )
 }

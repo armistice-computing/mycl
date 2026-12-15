@@ -499,7 +499,7 @@ async fn apply_operation_inner(
     }
     if matches!(kind, "document.write" | "document.editComment" | "document.ingestMarkdownOriginal"
         | "document.uploadIngest" | "block.insert" | "block.update" | "block.editText" | "block.replaceText"
-        | "block.delete") {
+        | "block.delete" | "block.redactTagNames") {
         let document_id = operation.document_id.as_deref().or_else(|| {
             operation.payload.get("documentId").or_else(|| operation.payload.get("document_id")).and_then(Value::as_str)
         });
@@ -550,12 +550,16 @@ async fn apply_operation_inner(
         "import.webClip" => super::web_clip_ops::apply_classified(app, operation)
             .await
             .map_err(ApplyOperationError::from),
-        "block.insert" | "block.update" | "block.editText" | "block.replaceText" | "block.delete" => {
+        "block.insert" | "block.update" | "block.editText" | "block.replaceText" | "block.delete"
+        | "block.redactTagNames" => {
             super::block_ops::apply_classified(app, operation)
                 .await
                 .map_err(ApplyOperationError::from)
         }
         "workspace.createDocument"
+        | "workspace.ensureTagPage"
+        | "workspace.redactTagPages"
+        | "workspace.bumpTagIndex"
         | "workspace.updateDocument"
         | "workspace.deleteDocument"
         | "workspace.createFolder"

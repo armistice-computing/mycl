@@ -785,6 +785,12 @@ fn remove_documents_not_held(
         if crate::geist_derived_view::is_derived(graph_dir, &id).map_err(AppError::storage)? {
             continue;
         }
+        // The todo and Done pages outlive a restore to a point from before
+        // them: their bodies stay, and the next ensureTagPage gives them a
+        // row again.
+        if crate::crdt_engine::tag_chips::is_fixed_tag_page(&id) {
+            continue;
+        }
         let document_dir = graph_dir.join("documents").join(&id);
         let on_disk = document_dir.join("document.json").is_file()
             || document_ydoc_state_path(graph_dir, &id).is_file();

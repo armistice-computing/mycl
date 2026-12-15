@@ -17,7 +17,9 @@ use crate::{
         loopback_hosted_export_document, loopback_hosted_list_documents,
         loopback_hosted_read_document, loopback_hosted_workspace_blob,
     },
-    loopback_http::{loopback_result, require_loopback_scope},
+    loopback_http::{
+        loopback_result, require_loopback_memory_read_for_document, require_loopback_scope,
+    },
     loopback_state::LoopbackState,
     loopback_workspace_document_routes::{
         loopback_create_workspace_document, loopback_create_workspace_folder,
@@ -138,6 +140,9 @@ pub(super) async fn loopback_read_document(
     AxumPath((graph_id, document_id)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(response) = require_loopback_scope(&headers, &state, "documents.read") {
+        return response;
+    }
+    if let Err(response) = require_loopback_memory_read_for_document(&headers, &state, &graph_id, &document_id) {
         return response;
     }
     loopback_result(read_document(state.app.clone(), graph_id, document_id))

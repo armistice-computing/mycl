@@ -52,7 +52,7 @@ const MARK_TAGS: &[&str] = &[
     "wireMark",
 ];
 
-const INLINE_ATOM_TAGS: &[&str] = &["footnote", "wikilink", "mathInline", "hardBreak"];
+const INLINE_ATOM_TAGS: &[&str] = &["footnote", "wikilink", "tagChip", "mathInline", "hardBreak"];
 
 const BLOCK_PROJECTION_TAGS: &[&str] = &[
     "paragraph",
@@ -906,6 +906,11 @@ fn atom_node_text(node: &TreeNode) -> Option<String> {
             .or_else(|| attrs.extra.get("blockPreview"))
             .cloned()
             .unwrap_or_default(),
+        Some("tagChip") => super::tag_chips::tag_chip_text(
+            attrs.extra.get("name").map(String::as_str),
+            attrs.extra.get("tagId").map(String::as_str),
+            attrs.extra.get("date").map(String::as_str),
+        ),
         Some("footnote") => attrs
             .footnote_content
             .as_ref()

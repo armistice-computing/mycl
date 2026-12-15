@@ -58,6 +58,23 @@ pub(super) async fn mcp_local_remember(
     // masquerade as failed memory writes and invite a duplicate retry.
     let mut warnings = Vec::new();
     if let Err(error) = materialize_memory_store(&graph_dir, &store) { warnings.push(error); }
+    drop(_guard);
+    let publication_app = app.clone();
+    let publication_graph_id = graph_id.clone();
+    let publication = crate::app_runtime::async_runtime::spawn_blocking(move || {
+        let _guard = crate::legacy_geist_import::mutation_guard()?;
+        crate::geist_memory_queue::publish_memory_queue_latest(&publication_app, &publication_graph_id)
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result);
+    let queue_document = match publication {
+        Ok((document_id, _)) => Some(document_id),
+        Err(error) => {
+            warnings.push(format!("memory queue projection: {error}"));
+            None
+        }
+    };
     if let Err(error) = touch_graph_updated_at(&graph_dir) { warnings.push(error.to_string()); }
     if let Err(error) = touch_profile_updated_at(&app) { warnings.push(error); }
     let mut result = crate::geist_memory_store::memory_json(&memory);
@@ -65,6 +82,9 @@ pub(super) async fn mcp_local_remember(
     result["success"] = serde_json::json!(true);
     result["warnings"] = serde_json::json!(warnings);
     result["source"] = serde_json::json!("local-memory-store");
+    if let Some(document_id) = queue_document {
+        result["memoryQueueDocumentId"] = serde_json::json!(document_id);
+    }
     Ok(result)
 }
 
@@ -123,6 +143,7 @@ struct RememberOutcome {
     /// validation halt (a step-level fault has no structured violations).
     /// Additive: `ok`/`halted_at`/`error` are unchanged.
     violations: Option<Vec<serde_json::Value>>,
+    projection_warnings: Vec<String>,
 }
 
 impl RememberOutcome {
@@ -147,6 +168,10 @@ impl RememberOutcome {
         }
         if let Some(violations) = self.violations {
             out["violations"] = serde_json::json!(violations);
+        }
+        if !self.projection_warnings.is_empty() {
+            out["projectionWarnings"] = serde_json::json!(self.projection_warnings.clone());
+            out["projection_warnings"] = serde_json::json!(self.projection_warnings);
         }
         out
     }
@@ -314,6 +339,7 @@ async fn ingest_memory_batch(
             halted_at: report.halted_at,
             error: Some(error),
             violations,
+            projection_warnings: Vec::new(),
         });
     }
 
@@ -321,6 +347,19 @@ async fn ingest_memory_batch(
     // write failure here is itself loud (the projection already committed, so the
     // caller must know the queue lagged).
     append_memory_queue(app, graph_id, &queue_contents)?;
+    let publication_app = app.clone();
+    let publication_graph_id = graph_id.to_string();
+    let publication = crate::app_runtime::async_runtime::spawn_blocking(move || {
+        let _guard = crate::legacy_geist_import::mutation_guard()?;
+        crate::geist_memory_queue::publish_memory_queue_latest(&publication_app, &publication_graph_id)
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result);
+    let projection_warnings = publication
+        .err()
+        .map(|error| vec![format!("memory queue projection: {error}")])
+        .unwrap_or_default();
 
     Ok(RememberOutcome {
         ok: true,
@@ -329,6 +368,7 @@ async fn ingest_memory_batch(
         halted_at: None,
         error: None,
         violations: None,
+        projection_warnings,
     })
 }
 
@@ -459,6 +499,9 @@ pub(super) fn mcp_local_archive_memories(
     if let Err(error) = write_memory_archive_file(&graph_dir, &archive_doc_id, &archive_memories) { warnings.push(error); }
     if let Err(error) = write_memory_archive_document(&app, &graph_dir, &graph_id,
         &archive_doc_id, &archived_at, store.memories.len(), &archive_memories) { warnings.push(error); }
+    if let Err(error) = crate::geist_memory_queue::publish_memory_queue(&app, &graph_id) {
+        warnings.push(format!("memory queue projection: {error}"));
+    }
     if let Err(error) = materialize_memory_store(&graph_dir, &store) { warnings.push(error); }
     if let Err(error) = touch_graph_updated_at(&graph_dir) { warnings.push(error.to_string()); }
     if let Err(error) = touch_profile_updated_at(&app) { warnings.push(error); }
@@ -556,6 +599,7 @@ mod tests {
             halted_at: Some(0),
             error: Some("memory validation halted".to_string()),
             violations: Some(violations.clone()),
+            projection_warnings: Vec::new(),
         };
         let json = outcome.into_json();
         assert_eq!(json["ok"], serde_json::json!(false));
@@ -575,9 +619,12 @@ mod tests {
             halted_at: None,
             error: None,
             violations: None,
+            projection_warnings: vec!["projection lagged".into()],
         };
         let json = outcome.into_json();
         assert!(json.get("violations").is_none(), "{json}");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["projection_warnings"], serde_json::json!(["projection lagged"]));
     }
 }
 
@@ -722,6 +769,7 @@ mod headless_tests {
             halted_at: report.halted_at,
             error: Some("memory apply halted".to_string()),
             violations: violations.clone(),
+            projection_warnings: Vec::new(),
         };
         let json = outcome.into_json();
         assert_eq!(json["ok"], serde_json::json!(false));

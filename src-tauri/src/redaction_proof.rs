@@ -149,6 +149,11 @@ struct YjsText {
 
 fn yjs_text(bytes: &[u8]) -> Option<YjsText> {
     use yrs::{types::ToJson, updates::decoder::Decode, GetString, ReadTxn, Transact};
+    // The canonical empty state of a document never written (a new tag page,
+    // for one) holds no words: it is read, and empty, not unreadable.
+    if bytes == crate::document_sidecar_store::empty_ydoc_update_v1().as_slice() {
+        return Some(YjsText { maps: String::new(), lists: Default::default() });
+    }
     let read = std::panic::catch_unwind(|| {
         let update = yrs::Update::decode_v1(bytes).ok()?;
         let doc = yrs::Doc::new();

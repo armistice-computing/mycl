@@ -58,10 +58,53 @@ pub(crate) async fn apply_classified(
         "block.editText" => block_edit_text(app, operation).await,
         "block.replaceText" => block_replace_text(app, operation).await,
         "block.delete" => block_delete(app, operation).await,
+        "block.redactTagNames" => block_redact_tag_names(app, operation).await,
         other => Err(ApplyOperationError::terminal(format!(
             "unsupported block operation: {other}"
         ))),
     }
+}
+
+/// A redaction's pass over one document's tag names (internal: enqueued only
+/// by redaction_reach, and absent from the loopback scope table). Payload:
+/// find, regex, wholeWord, replacement. Case is always ignored: tag names
+/// are lowercase. A replay is a no-op: the ledger, written in the same
+/// transaction, records it (a replacement that holds the find would
+/// otherwise be applied twice, review 3).
+async fn block_redact_tag_names(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperationResult<Value> {
+    let document_id = require_document_id(operation, "block.redactTagNames")?;
+    let payload = obj(&operation.payload);
+    let find = js_string_value(payload.get("find"))
+        .ok_or_else(|| ApplyOperationError::terminal("block.redactTagNames: find is required"))?;
+    let replacement = js_string_value(payload.get("replacement")).unwrap_or_default();
+    let flag = |name: &str| payload.get(name).map(js_truthy).unwrap_or(false);
+    let specs = super::tag_chips::tag_name_specs(&find, flag("regex"), flag("wholeWord"))
+        .map_err(ApplyOperationError::terminal)?;
+    let ctx = document_context(app, operation, &document_id).await?;
+    let operation_id = operation.operation_id.clone();
+    let completed_at = operation.enqueue_timestamp.clone();
+    let changed = ctx
+        .room
+        .update_doc(move |_doc, txn| {
+            if read_ledger_entry(txn, &operation_id).is_some() {
+                return Ok(0);
+            }
+            let fragment = content_fragment(txn);
+            let changed = super::tag_chips::redact_tag_names_in_fragment(txn, &fragment, &specs, &replacement);
+            let result = json!({ "changed": changed });
+            write_ledger_entry(
+                txn,
+                &operation_id,
+                LedgerWriteFields { op: "block.redactTagNames", completed_at: &completed_at, payload_hash: None, result: Some(&result) },
+            );
+            Ok(changed)
+        })
+        .await?;
+    // Always persist: a replay may be finishing a persist that failed.
+    persist_document(app, &ctx, operation)
+        .await
+        .map_err(ApplyOperationError::retryable_after_hot_commit)?;
+    Ok(json!({ "documentId": document_id, "changed": changed }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,12 +1637,14 @@ async fn finish_ledger_guarded(
 async fn block_insert(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperationResult<Value> {
     let document_id = require_document_id(operation, "block.insert")?;
     let payload = obj(&operation.payload);
-    let blocks = blocks_from_insert_payload(&payload, &operation.operation_id)?;
+    let mut blocks = blocks_from_insert_payload(&payload, &operation.operation_id)?;
     if blocks.is_empty() {
         return Err(ApplyOperationError::terminal(
             "block.insert: no parsable blocks in payload",
         ));
     }
+    // A block's tag attributes come from its chips, whoever writes it.
+    blocks.iter_mut().for_each(super::tag_chips::derive_tag_attrs_json);
     // Two blocks under one id would both be stored, and the second could
     // never be reached by its id.
     if let Some(id) = block_id_named_twice(&blocks) {
@@ -1736,6 +1781,7 @@ async fn block_update(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperat
 
     let ctx = document_context(app, operation, &document_id).await?;
     preflight_block_revision(&ctx, &operation.payload)?;
+    let today = super::tag_chips::local_today();
     let updated = ctx
         .room
         .update_doc(move |_doc, txn| {
@@ -1743,11 +1789,48 @@ async fn block_update(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperat
             let block_index = index_blocks_in_fragment(txn, &fragment);
             let mut updated: Vec<String> = Vec::new();
             let mut missing: Vec<String> = Vec::new();
+            let mut moved_to_done = false;
             for edit in &edits {
                 match block_index.get(&edit.block_id) {
                     None => missing.push(edit.block_id.clone()),
                     Some((element, _)) => {
-                        update_block_attributes(txn, element, &edit.attrs);
+                        let mut attrs = edit.attrs.clone();
+                        // Checking a block that holds a todo chip checks the
+                        // todo (tag rework): the chip moves, and the block's
+                        // derived tag attributes follow. The block itself
+                        // takes `checked` only if it has a box of its own.
+                        let checked = attrs.get("checked").and_then(|value| match value {
+                            Value::Bool(flag) => Some(*flag),
+                            Value::String(text) => match text.trim() {
+                                "true" => Some(true),
+                                "false" => Some(false),
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                        if let Some(checked) = checked {
+                            if super::tag_chips::block_holds_todo(txn, element) {
+                                if element.get_attribute(txn, "checked").is_none() {
+                                    attrs.remove("checked");
+                                }
+                                // On checked, ensure the done page even when no
+                                // chip moves: a replay after a crash finds the
+                                // chips already done.
+                                super::tag_chips::move_todo_chips(txn, element, checked, &today);
+                                moved_to_done |= checked;
+                            }
+                        }
+                        let touches_derived = checked.is_some()
+                            || super::tag_chips::DERIVED_TAG_ATTRS
+                                .iter()
+                                .any(|key| attrs.contains_key(*key));
+                        update_block_attributes(txn, element, &attrs);
+                        // The chips are the truth: derive after the caller's
+                        // attrs, so a data-tags in the same edit cannot
+                        // override what the chips say.
+                        if touches_derived && super::tag_chips::block_has_chips(txn, element) {
+                            super::tag_chips::derive_block_tag_attrs(txn, element);
+                        }
                         updated.push(edit.block_id.clone());
                     }
                 }
@@ -1770,14 +1853,26 @@ async fn block_update(app: &AppHandle, operation: &CrdtOperation) -> ApplyOperat
                         .collect(),
                 )
             };
-            Ok((updated, missing, previews))
+            Ok((updated, missing, previews, moved_to_done))
         })
         .await?;
-    let (updated, missing, previews) = (updated.0, updated.1, updated.2);
+    let (updated, missing, previews, moved_to_done) = updated;
 
     persist_document(app, &ctx, operation)
         .await
         .map_err(ApplyOperationError::retryable_after_hot_commit)?;
+    if moved_to_done {
+        // The done tag's page is made the first time a todo is checked; it is
+        // idempotent, and a replay moves no chip twice.
+        super::workspace_ops::ensure_done_tag_page(
+            app,
+            &operation.graph_id,
+            &operation.operation_id,
+            operation.enqueue_timestamp.parse::<f64>().unwrap_or(0.0),
+        )
+        .await
+        .map_err(ApplyOperationError::retryable_after_hot_commit)?;
+    }
     Ok(json!({ "success": true, "updated": updated, "blocks": previews, "missing": missing }))
 }
 

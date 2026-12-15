@@ -95,6 +95,9 @@ impl Request {
         for id in ids {
             let id = id.as_str().ok_or("documentIds must contain strings")?;
             crate::ids::validate_local_id(id, "document_id")?;
+            if super::tag_chips::is_fixed_tag_page(id) {
+                return Err(super::tag_chips::FIXED_TAG_PAGE_KEPT.into());
+            }
             if !seen.insert(id) {
                 return Err(format!("duplicate documentId: {id}"));
             }

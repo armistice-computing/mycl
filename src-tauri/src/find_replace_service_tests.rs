@@ -1468,3 +1468,168 @@ fn a_redaction_drops_a_version_that_holds_the_word_only_in_an_attribute() {
         });
     });
 }
+
+/// A redaction reaches tag names (tag rework; Eschaton's ruling, 12/07): the
+/// word is replaced inside each name and the result made a valid tag again.
+/// The tag page keeps its id (so chips still point to it) and takes the new
+/// name; the name map and every chip follow; a new name that collides with a
+/// live tag stays a separate page, and the name keeps naming the older one.
+#[test]
+fn a_redaction_reaches_tag_pages_chip_names_and_tag_attributes() {
+    with_graph(|app| {
+        crate::app_runtime::async_runtime::block_on(async {
+            use crate::crdt_queue::{enqueue_crdt_operation, EnqueueCrdtOperationInput};
+            let op = |kind: &str, document_id: Option<&str>, payload: Value| {
+                enqueue_crdt_operation(
+                    app.clone(),
+                    EnqueueCrdtOperationInput {
+                        kind: kind.into(),
+                        graph_id: GRAPH.into(),
+                        document_id: document_id.map(str::to_string),
+                        payload,
+                    },
+                )
+            };
+            let acme = op("workspace.ensureTagPage", None, json!({ "name": "acme-gig" })).await.unwrap();
+            let acme_id = acme["tagId"].as_str().unwrap().to_string();
+            let older = op("workspace.ensureTagPage", None, json!({ "name": "client-gig" })).await.unwrap();
+            let older_id = older["tagId"].as_str().unwrap().to_string();
+            let xml = format!(
+                "{}{}{}",
+                format!(r#"<paragraph data-block-id="p1">Load in <tagChip name="acme-gig" tagId="{acme_id}"/> <tagChip name="todo" tagId="tag-todo"/></paragraph>"#),
+                r#"<paragraph data-block-id="p2">Call them <tagChip name="acme"/></paragraph>"#,
+                r#"<paragraph data-block-id="p3" data-tags="[&quot;acme-legacy&quot;]" data-tag-expirations="{&quot;acme-legacy&quot;:&quot;2026-12-31&quot;}">An old tag</paragraph>"#,
+            );
+            crate::document_mutation_service::mcp_local_write_document(
+                app.clone(),
+                &json!({ "graphId": GRAPH, "documentId": "gigs", "title": "Gigs", "content": xml, "format": "xml" }),
+            )
+            .await
+            .unwrap();
+
+            let done = crate::document_chronicle::with_actor(
+                crate::document_chronicle::ChronicleActor::human_owner(),
+                call(&app, json!({ "find": "ACME", "replacement": "client", "redact": true, "apply": true })),
+            )
+            .await
+            .unwrap();
+            let pages = &done["redaction"]["tagPages"];
+            assert_eq!(pages["pagesRenamed"][0]["documentId"], acme_id.as_str(), "{done}");
+            assert_eq!(pages["pagesRenamed"][0]["to"], "client-gig", "{done}");
+            let skipped = done["skipped"].as_array().cloned().unwrap_or_default();
+            assert!(skipped.iter().all(|s| !s.to_string().contains("can't be renamed")), "no lock noise: {done}");
+
+            let graph_dir = crate::graph_paths::existing_graph_dir(&app, GRAPH).unwrap();
+            let workspace = std::fs::read_to_string(graph_dir.join("ydocs/workspace/workspace.json")).unwrap();
+            assert!(!workspace.contains("acme"), "{workspace}");
+            // The renamed page keeps its id and kind. The two stay separate,
+            // and the name names the older page: the one created first.
+            let again = op("workspace.ensureTagPage", None, json!({ "name": "client-gig" })).await.unwrap();
+            assert_eq!(again["tagId"], acme_id.as_str(), "acme-gig was made before client-gig");
+            assert_ne!(older_id, acme_id);
+            assert_eq!(again["created"], false);
+            let record = |id: &str| -> Value {
+                crate::storage::read_json(&graph_dir.join("documents").join(id).join("document.json")).unwrap()
+            };
+            assert_eq!(record(&acme_id)["title"], "client-gig", "the page's own record follows");
+            // Its title is still locked against ordinary renames.
+            let locked = op("workspace.updateDocument", Some(&acme_id), json!({ "documentId": acme_id, "title": "x" })).await;
+            assert!(locked.unwrap_err().contains("can't be renamed"));
+
+            let xml = record("gigs")["tiptapXml"].as_str().unwrap().to_string();
+            assert!(!xml.to_lowercase().contains("acme"), "{xml}");
+            assert!(xml.contains(&format!(r#"name="client-gig" tagId="{acme_id}""#)) || xml.contains(r#"name="client-gig""#), "{xml}");
+            assert!(xml.contains(r#"name="client""#), "an unresolved chip by name: {xml}");
+            assert!(xml.contains("client-legacy"), "a legacy data-tags name: {xml}");
+            assert!(xml.contains(r#"name="todo""#), "an unmatched chip stays: {xml}");
+
+            let places: Vec<String> = done["proof"]["places"].as_object().unwrap().keys().cloned().collect();
+            for live in ["a document", "the workspace (names of folders, files and documents; wires)"] {
+                assert!(!places.contains(&live.to_string()), "{live} still holds the word: {}", done["proof"]);
+            }
+            // An empty tag page's saved state is read, not "unread".
+            let unread = done["proof"]["unread"].to_string();
+            assert!(!unread.contains("/tag-"), "{unread}");
+        });
+    });
+}
+
+/// Review 3: a multi-word find reaches the joined tag name, a quote's inner
+/// paragraph is reached, the hashed map is gone (no trace of the word in the
+/// workspace), and a replacement that holds the find is applied once.
+#[test]
+fn a_redaction_reaches_joined_names_quotes_and_applies_once() {
+    with_graph(|app| {
+        crate::app_runtime::async_runtime::block_on(async {
+            use crate::crdt_queue::{enqueue_crdt_operation, EnqueueCrdtOperationInput};
+            let op = |kind: &str, payload: Value| {
+                enqueue_crdt_operation(
+                    app.clone(),
+                    EnqueueCrdtOperationInput { kind: kind.into(), graph_id: GRAPH.into(), document_id: None, payload },
+                )
+            };
+            let page = op("workspace.ensureTagPage", json!({ "name": "john-smith" })).await.unwrap();
+            let page_id = page["tagId"].as_str().unwrap().to_string();
+            let xml = format!(
+                "{}{}",
+                format!(r#"<paragraph data-block-id="p1">Met <tagChip name="john-smith" tagId="{page_id}"/></paragraph>"#),
+                r#"<blockquote data-block-id="q1"><paragraph data-tags="[&quot;john_smith&quot;]">Said so <tagChip name="john_smith"/></paragraph></blockquote>"#,
+            );
+            crate::document_mutation_service::mcp_local_write_document(
+                app.clone(),
+                &json!({ "graphId": GRAPH, "documentId": "people", "title": "People", "content": xml, "format": "xml" }),
+            )
+            .await
+            .unwrap();
+
+            let done = crate::document_chronicle::with_actor(
+                crate::document_chronicle::ChronicleActor::human_owner(),
+                call(&app, json!({ "find": "John Smith", "replacement": "the contact", "redact": true, "apply": true })),
+            )
+            .await
+            .unwrap();
+            let graph_dir = crate::graph_paths::existing_graph_dir(&app, GRAPH).unwrap();
+            let record: Value = crate::storage::read_json(&graph_dir.join("documents/people/document.json")).unwrap();
+            let xml = record["tiptapXml"].as_str().unwrap().to_string();
+            assert!(xml.contains(r#"name="the-contact""#), "{xml}");
+            assert!(!xml.contains("john_smith"), "the quote's paragraph is reached: {xml}");
+            let page: Value = crate::storage::read_json(&graph_dir.join("documents").join(&page_id).join("document.json")).unwrap();
+            assert_eq!(page["title"], "the-contact");
+            // The name now names the renamed page.
+            let again = op("workspace.ensureTagPage", json!({ "name": "the-contact" })).await.unwrap();
+            assert_eq!(again["tagId"], page_id.as_str());
+            // The workspace's saved state holds no form of the name, plain or hashed.
+            use sha2::Digest;
+            let hashed = format!("{:x}", sha2::Sha256::digest(b"john-smith"));
+            let state = std::fs::read(graph_dir.join("ydocs/workspace/update-v1.bin")).unwrap();
+            let state = String::from_utf8_lossy(&state);
+            assert!(!state.contains(&hashed), "no hashed key");
+            let form_places: Vec<String> = done["proof"]["tagNameForms"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|form| form["places"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>()).unwrap_or_default())
+                .collect();
+            for place in &form_places {
+                assert!(
+                    place == "the RDF store's files" || place == "the operation journal",
+                    "{place} holds a joined form: {}",
+                    done["proof"]
+                );
+            }
+
+            // A replacement that holds the find is applied once.
+            crate::document_chronicle::with_actor(
+                crate::document_chronicle::ChronicleActor::human_owner(),
+                call(&app, json!({ "find": "contact", "replacement": "contact-kept", "redact": true, "apply": true })),
+            )
+            .await
+            .unwrap();
+            let record: Value = crate::storage::read_json(&graph_dir.join("documents/people/document.json")).unwrap();
+            let xml = record["tiptapXml"].as_str().unwrap().to_string();
+            assert!(xml.contains(r#"name="the-contact-kept""#), "{xml}");
+            assert!(!xml.contains("kept-kept"), "{xml}");
+        });
+    });
+}

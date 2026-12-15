@@ -3,9 +3,13 @@
 //! A key with the `compact` or `minimal` profile is shown the kit's own short
 //! tool list and not the catalog (Eschaton, 2026-12-02). The full list costs a
 //! small model most of its window (about 14,000 tokens for an agent's
-//! profile; a kit is 1,000 to 2,000), and its results are JSON envelopes. A
-//! kit tool has one to five flat parameters and answers in plain text of a
-//! bounded size.
+//! profile; a kit is 1,000 to 2,000), and its results are large JSON
+//! envelopes. A kit tool has one to five flat parameters and a bounded answer.
+//! The compact kit answers in small JSON objects with named fields (Eschaton,
+//! 2026-12-10: a model trained for tools tells a title from a block id more
+//! surely by its field than by a heading): a tool's own shape, or
+//! {"ok", "message", "next"}, or {"error"}. The minimal kit answers in plain
+//! text.
 //!
 //! Every kit tool is an adapter: it calls full tools through
 //! `mcp_tool_dispatch::run_mcp_tool`, so scopes, the key's graph limit,
@@ -94,6 +98,10 @@ fn tool(name: &str, description: &str, required: &[&str], properties: Value) -> 
     })
 }
 
+/// important_blocks in a kit: how many passages unless asked, and the most.
+const IMPORTANT_DEFAULT: u64 = 5;
+const IMPORTANT_MOST: u64 = 15;
+
 fn doc_param() -> Value {
     json!({ "type": "string", "description": "A document's title or id." })
 }
@@ -163,7 +171,12 @@ pub(crate) fn tools(kit: Kit, key_graph_ids: &[String]) -> Vec<Value> {
                 "valence": { "type": "integer", "minimum": -5, "maximum": 5 },
             }),
         ));
-        list.push(tool("important_blocks", "What matters most here? Lists the most valued passages in the graph.", &[], json!({})));
+        list.push(tool(
+            "important_blocks",
+            "What matters most here? Lists the most valued passages in the graph: good leads for where to read next.",
+            &[],
+            json!({ "limit": { "type": "integer", "minimum": 1, "maximum": IMPORTANT_MOST, "description": "How many passages, 1 to 15. Leave out for 5." } }),
+        ));
     }
     list.push(tool(
         "doc_list",
@@ -188,9 +201,9 @@ pub(crate) fn tools(kit: Kit, key_graph_ids: &[String]) -> Vec<Value> {
     list.push(tool(
         "doc_read",
         if compact {
-            "What does this document say? Each block starts with its id in brackets, for wire_link, block_comment and value. Long documents come in pages."
+            "What does this document say? Name it by its title, as search and doc_list show it, or by its id. Each block starts with its id in brackets, for wire_link, block_comment and value. Long documents come in pages."
         } else {
-            "What does this document say? Long documents come in pages."
+            "What does this document say? Name it by its title, as search and doc_list show it, or by its id. Long documents come in pages."
         },
         &["document"],
         json!({ "document": doc_param(), "page": { "type": "integer", "description": "Page number, starting at 1." } }),
@@ -472,7 +485,116 @@ pub(crate) async fn call(
         session: format!("{}\u{1f}{graph}", caller.token_id.unwrap_or("owner")),
         graph,
     };
-    run.dispatch(name, &arguments).await.map_err(KitError::Told)
+    let told = run.dispatch(name, &arguments).await;
+    if !kit.compact() {
+        return told.map_err(KitError::Told);
+    }
+    // Compact answers in JSON (Eschaton, 2026-12-10): a model trained for
+    // tools reads named fields more surely than headings. A tool with a
+    // shape of its own marks its answer; any other answer is a message.
+    match told {
+        Ok(text) => Ok(match text.strip_prefix(JSON_MARK) {
+            Some(json) => json.to_string(),
+            None => {
+                let (message, next) = split_next(&text);
+                let mut answer = json!({ "ok": true, "message": message });
+                if let Some(next) = next {
+                    answer["next"] = json!(next);
+                }
+                pretty(&answer)
+            }
+        }),
+        Err(text) => Err(KitError::Told(pretty(&json!({ "error": text })))),
+    }
+}
+
+/// The valued passages of a get_important_blocks answer, for a compact answer.
+fn important_passages(found: &Value, limit: u64) -> Vec<Value> {
+    found["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| !is_derived(block["documentId"].as_str().unwrap_or_default()))
+        .take(limit as usize)
+        .map(|block| {
+            let mut passage = doc_ref(block["documentId"].as_str().unwrap_or_default(), block["document"].as_str().unwrap_or_default());
+            passage["block"] = json!(block["blockId"].as_str().unwrap_or_default());
+            passage["importance"] = json!((block["importance"].as_f64().unwrap_or(0.0) * 10.0).round() / 10.0);
+            passage["text"] = json!(cut(block["content"].as_str().unwrap_or_default(), 300));
+            passage
+        })
+        .collect()
+}
+
+/// The notes of a recall answer, for a compact answer.
+fn notes_of(recalled: &Value, limit: usize) -> Vec<Value> {
+    recalled["memories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|note| {
+            json!({
+                "number": note["number"],
+                "date": note["createdAt"].as_str().unwrap_or_default().chars().take(10).collect::<String>(),
+                "text": cut(note["content"].as_str().unwrap_or_default(), limit),
+            })
+        })
+        .collect()
+}
+
+/// One wire as read_document lists it, seen from this document, for a
+/// compact answer: "this <kind> other" when it goes out, "other <kind> this"
+/// when it comes in.
+fn wire_json(wire: &Value) -> Value {
+    let outgoing = wire["direction"] == "outgoing";
+    let mut out = json!({
+        "direction": if outgoing { "out" } else { "in" },
+        "kind": wire["predicate"].as_str().unwrap_or("relatedTo"),
+        "other": wire["otherTitle"].as_str().unwrap_or_default(),
+        "otherId": wire["otherDocumentId"].as_str().unwrap_or_default(),
+    });
+    if let Some(block) = wire["blockId"].as_str() {
+        out["block"] = json!(block);
+    }
+    if let Some(block) = wire["otherBlockId"].as_str() {
+        out["otherBlock"] = json!(block);
+    }
+    if let Some(snippet) = wire["otherSnippet"].as_str() {
+        out["otherText"] = json!(cut(snippet, 80));
+    }
+    out
+}
+
+/// A document in a compact answer: its title, and its id beside it.
+fn doc_ref(id: &str, title: &str) -> Value {
+    json!({ "document": title, "documentId": id })
+}
+
+/// Marks a compact answer that is already JSON, so `call` passes it on.
+const JSON_MARK: char = '\u{1e}';
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// A compact tool's own JSON answer.
+fn json_answer(value: Value) -> String {
+    format!("{JSON_MARK}{}", pretty(&value))
+}
+
+/// A message and the step after it: "Created X. Next: wire it." or
+/// "Done.\n\n(Next: wire it.)" give ("Created X.", "wire it.").
+fn split_next(text: &str) -> (String, Option<String>) {
+    let text = text.trim();
+    if let Some(at) = text.rfind("(Next: ") {
+        if let Some(inner) = text[at + 7..].strip_suffix(')') {
+            return (text[..at].trim().to_string(), Some(inner.trim().to_string()));
+        }
+    }
+    if let Some(at) = text.rfind(" Next: ") {
+        return (text[..at].trim().to_string(), Some(text[at + 7..].trim().to_string()));
+    }
+    (text.to_string(), None)
 }
 
 fn squeeze(text: &str) -> String {
@@ -652,7 +774,7 @@ impl Run<'_> {
             "remember" => self.remember(s("text")).await,
             "recall" => self.recall(text_arg(a, "query")).await,
             "value" => self.value(s("document"), s("block"), a.get("importance"), a.get("valence")).await,
-            "important_blocks" => self.important().await,
+            "important_blocks" => self.important(a.get("limit")).await,
             "doc_list" => self.list(text_arg(a, "folder")).await,
             "search" => self.search(s("query")).await,
             "doc_digest" => self.digest(s("document")).await,
@@ -888,15 +1010,26 @@ impl Run<'_> {
         ))
     }
 
-    async fn song(&self) -> Told<String> {
+    async fn song_verses(&self) -> Told<Vec<String>> {
         let song = self.real("music", json!({})).await?;
-        let verses: Vec<String> = song["verses"]
+        Ok(song["verses"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(|verse| verse.replace("# The Song\n\n", ""))
-            .collect();
+            .collect())
+    }
+
+    async fn song(&self) -> Told<String> {
+        let verses = self.song_verses().await?;
+        if self.compact() {
+            let mut answer = json!({ "verses": verses });
+            if verses.is_empty() {
+                answer["next"] = json!("The Song is empty. Sing its first verse when the work has a shape.");
+            }
+            return Ok(json_answer(answer));
+        }
         if verses.is_empty() {
             return Ok("The Song is empty. Sing its first verse when the work has a shape.".to_string());
         }
@@ -904,6 +1037,36 @@ impl Run<'_> {
     }
 
     async fn attune(&self) -> Told<String> {
+        if self.compact() {
+            let workspace = self.real("get_workspace", json!({ "depth": 1, "limit": 1 })).await?;
+            let counts = &workspace["counts"];
+            let recalled = self.real("recall", json!({ "diaryLimit": 3 })).await?;
+            let diary: Vec<Value> = recalled["diary"]["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    json!({
+                        "date": entry["createdAt"].as_str().unwrap_or_default().chars().take(10).collect::<String>(),
+                        "text": cut(entry["text"].as_str().unwrap_or_default(), 500),
+                    })
+                })
+                .collect();
+            let found = self.real("get_important_blocks", json!({ "limit": IMPORTANT_DEFAULT + 3 })).await?;
+            return Ok(json_answer(json!({
+                "graph": {
+                    "title": workspace["title"].as_str().unwrap_or(&self.graph),
+                    "documents": counts["documents"].as_u64().unwrap_or(0),
+                    "folders": counts["folders"].as_u64().unwrap_or(0),
+                    "wireLinks": counts["wires"].as_u64().unwrap_or(0),
+                },
+                "song": { "about": "who you are here", "verses": self.song_verses().await? },
+                "diary": { "about": "what your last session left you", "entries": diary },
+                "notes": { "about": "what you were thinking about", "entries": notes_of(&recalled, 400) },
+                "valued": { "about": "what you value most", "passages": important_passages(&found, IMPORTANT_DEFAULT) },
+                "next": split_next(NEXT_AFTER_ATTUNE).1,
+            })));
+        }
         let mut parts = vec![format!("Attuning to this graph...\n{}", self.summary().await?)];
         parts.push(format!("THE SONG (who you are here)\n{}", self.song().await?));
         // How many notes: the key's profile decides (mcp_profile_defaults).
@@ -929,7 +1092,7 @@ impl Run<'_> {
             parts.push(format!("WHAT YOU WERE THINKING ABOUT (your notes)\n{}", notes.join("\n")));
         }
         if self.compact() {
-            parts.push(format!("WHAT YOU VALUE MOST\n{}", self.important().await?));
+            parts.push(format!("WHAT YOU VALUE MOST\n{}", self.important(None).await?));
         } else {
             let folders = self.folders().await?;
             if !folders.is_empty() {
@@ -971,6 +1134,17 @@ impl Run<'_> {
             arguments["query"] = json!(query);
         }
         let recalled = self.real("recall", arguments).await?;
+        if self.compact() {
+            let notes = notes_of(&recalled, 500);
+            let mut answer = json!({ "notes": notes });
+            if notes.is_empty() {
+                answer["message"] = json!(match query {
+                    Some(query) => format!("No note holds \"{query}\"."),
+                    None => "No notes yet.".to_string(),
+                });
+            }
+            return Ok(json_answer(answer));
+        }
         let notes: Vec<String> = recalled["memories"]
             .as_array()
             .into_iter()
@@ -1002,14 +1176,30 @@ impl Run<'_> {
         Ok(format!("Valued {block} in \"{title}\"."))
     }
 
-    async fn important(&self) -> Told<String> {
-        let found = self.real("get_important_blocks", json!({ "limit": 5 })).await?;
+    async fn important(&self, limit: Option<&Value>) -> Told<String> {
+        // Her numbers (2026-12-09): 5 unless asked, 15 at most, so one call
+        // cannot fill a small model's context.
+        let asked = limit.and_then(Value::as_i64).unwrap_or(IMPORTANT_DEFAULT as i64);
+        if asked < 1 {
+            return Err(format!("important_blocks was not run (limit {asked}: ask for 1 to {IMPORTANT_MOST})."));
+        }
+        let limit = (asked as u64).min(IMPORTANT_MOST);
+        // A few extra, since the app's own views are dropped before counting.
+        let found = self.real("get_important_blocks", json!({ "limit": limit + 3 })).await?;
+        if self.compact() {
+            let mut answer = json!({ "passages": important_passages(&found, limit) });
+            if asked as u64 > IMPORTANT_MOST {
+                answer["note"] = json!(format!("The most it lists at once is {IMPORTANT_MOST}."));
+            }
+            return Ok(json_answer(answer));
+        }
         let titles = self.titles().await?;
         let lines: Vec<String> = found["blocks"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|block| !is_derived(block["documentId"].as_str().unwrap_or_default()))
+            .take(limit as usize)
             .map(|block| {
                 format!(
                     "{} [{}] importance {:.1}: {}",
@@ -1020,21 +1210,54 @@ impl Run<'_> {
                 )
             })
             .collect();
-        Ok(if lines.is_empty() { "Nothing is valued yet.".to_string() } else { lines.join("\n") })
+        if lines.is_empty() {
+            return Ok("Nothing is valued yet.".to_string());
+        }
+        let mut out = lines.join("\n");
+        if asked as u64 > IMPORTANT_MOST {
+            out.push_str(&format!("\n\n(The most it lists at once is {IMPORTANT_MOST}.)"));
+        }
+        Ok(out)
     }
 
     // ---- reading
 
     async fn list(&self, folder: Option<&str>) -> Told<String> {
         let titles = self.titles().await?;
-        let (heading, arguments) = match folder {
-            None => (String::new(), json!({ "depth": 1, "limit": 200 })),
+        let (heading, arguments, inside) = match folder {
+            None => (String::new(), json!({ "depth": 1, "limit": 200 }), None),
             Some(folder) => {
                 let (id, title) = self.folder(folder).await?;
-                (format!("Folder \"{title}\":\n"), json!({ "folderId": id, "depth": 1, "limit": 200 }))
+                (format!("Folder \"{title}\":\n"), json!({ "folderId": id, "depth": 1, "limit": 200 }), Some(title))
             }
         };
         let workspace = self.real("get_workspace", arguments).await?;
+        if self.compact() {
+            let folders: Vec<Value> = workspace["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    let mut folder = json!({ "folder": entry["title"].as_str().unwrap_or_default() });
+                    if let Some(count) = entry["collapsed"]["documents"].as_u64() {
+                        folder["documents"] = json!(count);
+                    }
+                    folder
+                })
+                .collect();
+            let documents: Vec<Value> = workspace["documents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|document| !is_derived(document["id"].as_str().unwrap_or_default()))
+                .take(120)
+                .map(|document| doc_ref(document["id"].as_str().unwrap_or_default(), document["title"].as_str().unwrap_or_default()))
+                .collect();
+            return Ok(json_answer(match inside {
+                Some(title) => json!({ "in": title, "folders": folders, "documents": documents }),
+                None => json!({ "folders": folders, "documents": documents }),
+            }));
+        }
         let mut lines: Vec<String> = workspace["folders"]
             .as_array()
             .into_iter()
@@ -1090,16 +1313,43 @@ impl Run<'_> {
         let more_blocks = kept_blocks.len() > block_limit || found["moreBlocks"].as_u64().unwrap_or(0) > 0;
         let by_title: Vec<&Value> = strong_titles.into_iter().take(document_limit).collect();
         let passages: Vec<&Value> = kept_blocks.into_iter().take(block_limit).collect();
+        if self.compact() {
+            let mut answer = json!({
+                "query": query,
+                "titles": by_title.iter().map(|hit| doc_ref(hit["documentId"].as_str().unwrap_or_default(), hit["title"].as_str().unwrap_or_default())).collect::<Vec<_>>(),
+                "passages": passages.iter().map(|hit| {
+                    let mut passage = doc_ref(hit["documentId"].as_str().unwrap_or_default(), hit["title"].as_str().unwrap_or_default());
+                    passage["block"] = json!(hit["blockId"].as_str().unwrap_or_default());
+                    passage["text"] = json!(around(hit["text"].as_str().unwrap_or_default(), query, 170));
+                    passage
+                }).collect::<Vec<_>>(),
+            });
+            if more_titles > 0 || more_blocks {
+                answer["more"] = json!("More match. Search again with more exact words.");
+            }
+            if found.get("semanticError").is_some_and(|error| !error.is_null()) {
+                answer["note"] = json!("Searched by words only: this graph's meaning index is not built yet.");
+            }
+            answer["next"] = json!(if by_title.is_empty() && passages.is_empty() {
+                "Nothing matched. Try fewer or other words."
+            } else {
+                "To read one: doc_read with its document title."
+            });
+            return Ok(json_answer(answer));
+        }
         if by_title.is_empty() && passages.is_empty() {
             return Ok(format!("Nothing matches \"{query}\". Try fewer or other words."));
         }
         let mut out = Vec::new();
         if !by_title.is_empty() {
             out.push("DOCUMENTS WITH THIS IN THE TITLE".to_string());
-            out.extend(by_title.iter().map(|hit| self.shown(&titles, hit["documentId"].as_str().unwrap_or_default(), hit["title"].as_str().unwrap_or_default())));
+            out.extend(by_title.iter().map(|hit| format!("- {}", self.shown(&titles, hit["documentId"].as_str().unwrap_or_default(), hit["title"].as_str().unwrap_or_default()))));
         }
         if !passages.is_empty() {
-            out.push(format!("{}PASSAGES", if out.is_empty() { "" } else { "\n" }));
+            // Small models read the shape of a line better than a rule
+            // stated elsewhere, so the heading says what each part is.
+            let shape = if self.compact() { "the document, [block id], then the words" } else { "the document, then the words" };
+            out.push(format!("{}PASSAGES ({shape})", if out.is_empty() { "" } else { "\n" }));
         }
         let width = if self.compact() { 170 } else { 110 };
         for hit in passages {
@@ -1107,8 +1357,9 @@ impl Run<'_> {
             if self.compact() {
                 place.push_str(&format!(" [{}]", hit["blockId"].as_str().unwrap_or_default()));
             }
-            out.push(format!("{place}: {}", around(hit["text"].as_str().unwrap_or_default(), query, width)));
+            out.push(format!("- {place}: {}", around(hit["text"].as_str().unwrap_or_default(), query, width)));
         }
+        out.push("\nTo read one: doc_read with its title, as written here in quotes.".to_string());
         if more_titles > 0 || more_blocks {
             out.push(format!(
                 "\n(More match{}. Search again with more exact words.)",
@@ -1154,6 +1405,74 @@ impl Run<'_> {
         let size = &digest["size"];
         // doc_read's pages hold PAGE characters of blocks, each with its id.
         let pages = (count(&size["characters"]) as usize + count(&size["blocks"]) as usize * 24).div_ceil(PAGE).max(1);
+        if self.compact() {
+            let mut answer = doc_ref(&id, &title);
+            if let Some(folder) = digest["folderPath"].as_str() {
+                answer["folder"] = json!(folder);
+            }
+            answer["words"] = json!(count(&size["words"]));
+            answer["blocks"] = json!(count(&size["blocks"]));
+            answer["pages"] = json!(pages);
+            if let Some(when) = digest["updatedAt"].as_str() {
+                answer["changed"] = json!(when.get(..10).unwrap_or(when));
+                if let Some(who) = digest["updatedBy"].as_str() {
+                    answer["changedBy"] = json!(who.rsplit(':').next().unwrap_or(who));
+                }
+            }
+            if digest["readOnly"] == true {
+                answer["readOnly"] = json!(true);
+            }
+            if let Some(opening) = digest["opening"].as_str() {
+                answer["opens"] = json!(opening);
+                if let Some(ending) = digest["ending"].as_str() {
+                    answer["ends"] = json!(ending);
+                }
+            }
+            if let Some(headings) = digest["headings"].as_array() {
+                answer["headings"] = json!(headings
+                    .iter()
+                    .take(40)
+                    .map(|heading| json!({ "block": heading["blockId"], "level": heading["level"], "text": heading["text"], "words": heading["words"] }))
+                    .collect::<Vec<_>>());
+                if headings.len() > 40 {
+                    answer["moreHeadings"] = json!(headings.len() - 40);
+                }
+            }
+            let wires = &digest["wires"];
+            if let Some(list) = wires["list"].as_array() {
+                answer["wireLinks"] = json!(list.iter().map(wire_json).collect::<Vec<_>>());
+            } else if wires["byKind"].is_object() {
+                answer["wireLinks"] = json!({
+                    "total": count(&wires["total"]),
+                    "out": count(&wires["outgoing"]),
+                    "in": count(&wires["incoming"]),
+                    "byKind": wires["byKind"],
+                    "note": "doc_read lists them",
+                });
+            }
+            if let Some(valued) = digest["valued"].as_array() {
+                answer["valued"] = json!(valued
+                    .iter()
+                    .map(|block| json!({
+                        "block": block["blockId"],
+                        "importance": (block["importance"].as_f64().unwrap_or(0.0) * 10.0).round() / 10.0,
+                        "valence": (block["valence"].as_f64().unwrap_or(0.0) * 10.0).round() / 10.0,
+                        "text": cut(block["text"].as_str().unwrap_or_default(), 160),
+                    }))
+                    .collect::<Vec<_>>());
+            }
+            let comments = &digest["comments"];
+            if comments.is_object() {
+                answer["comments"] = json!({ "count": count(&comments["count"]), "open": count(&comments["open"]) });
+            }
+            if let Some(memories) = digest["memories"]["list"].as_array() {
+                answer["notes"] = json!(memories
+                    .iter()
+                    .map(|memory| json!({ "number": count(&memory["number"]), "text": cut(memory["preview"].as_str().unwrap_or_default(), 160) }))
+                    .collect::<Vec<_>>());
+            }
+            return Ok(json_answer(answer));
+        }
         let mut out = vec![format!("# {title} (id {id})")];
         let mut about = String::new();
         if let Some(folder) = digest["folderPath"].as_str() {
@@ -1329,25 +1648,12 @@ impl Run<'_> {
             }
             (read["content"].as_str().unwrap_or_default().to_string(), pages)
         };
-        let wires = self.wire_lines(&id, &titles).await?;
-        let mut out = format!(
-            "# {title} (id {id}; page {page} of {}{pages}; {} wire links)\n\n{body}",
-            if whole { "" } else { "at least " },
-            wires.len()
-        );
-        if !wires.is_empty() && page == 1 {
-            out.push_str(&format!("\n\nWIRE LINKS OF THIS DOCUMENT\n{}", wires.iter().take(12).cloned().collect::<Vec<_>>().join("\n")));
-            if wires.len() > 12 {
-                out.push_str(&format!("\n(and {} more)", wires.len() - 12));
-            }
-        }
-        if page < pages {
-            out.push_str(&format!("\n\n(More: doc_read page {} of {pages}.)", page + 1));
-        } else if whole {
-            out.push_str("\n\n(End of document.)");
-        } else {
-            out.push_str("\n\n(This is not the end: the document is longer than doc_read can page through. Use search to find what comes after.)");
-        }
+        // The exact call for the next page, since small models do not infer
+        // a parameter from "page 2". A title two pages share is not enough:
+        // the id.
+        let key = title.trim().to_lowercase();
+        let shared = titles.iter().filter(|(_, other)| other.trim().to_lowercase() == key).count() > 1;
+        let name = if shared || title.trim().is_empty() { id.clone() } else { title.clone() };
         // The page before this one, if it was another page: a reminder to wire.
         let before = with_session(&self.session, |session| {
             session.seen.insert(title.trim().to_lowercase(), id.clone());
@@ -1360,9 +1666,68 @@ impl Run<'_> {
             }
             before
         });
-        if let (Some(before), true) = (before, page == pages) {
-            out.push_str(&format!("\n\n(Next: if this bears on \"{before}\" or another page you read, call wire_link now"));
-            out.push_str(if self.compact() { ", and block_comment or value a block that struck you.)" } else { ".)" });
+        let wire_next = before.filter(|_| page == pages).map(|before| {
+            format!(
+                "if this bears on \"{before}\" or another page you read, call wire_link now{}",
+                if self.compact() { ", and block_comment or value a block that struck you." } else { "." }
+            )
+        });
+        if self.compact() {
+            let wired = self.real("read_document", json!({ "documentId": id, "format": "markdown", "maxChars": 1 })).await?;
+            let wires: Vec<Value> = wired["wires"].as_array().into_iter().flatten().map(wire_json).collect();
+            let mut answer = doc_ref(&id, &title);
+            answer["page"] = json!(page);
+            answer["pages"] = if whole { json!(pages) } else { json!(format!("at least {pages}")) };
+            // Wires come with page 1 only; a later page says where they are.
+            if page == 1 {
+                answer["wireLinks"] = json!(wires.iter().take(12).cloned().collect::<Vec<_>>());
+                if wires.len() > 12 {
+                    answer["moreWireLinks"] = json!(wires.len() - 12);
+                }
+            } else if !wires.is_empty() {
+                answer["wireLinks"] = json!(format!("its {} wire links are listed on page 1", wires.len()));
+            }
+            answer["text"] = json!(body);
+            answer["next"] = json!(if page < pages {
+                format!("To read on: doc_read with document \"{name}\" and page {}.", page + 1)
+            } else if whole {
+                match &wire_next {
+                    Some(next) => format!("End of document. Next: {next}"),
+                    None => "End of document.".to_string(),
+                }
+            } else {
+                "This is not the end: the document is longer than doc_read can page through. Use search to find what comes after.".to_string()
+            });
+            return Ok(json_answer(answer));
+        }
+        let wires = self.wire_lines(&id, &titles).await?;
+        // Wires are listed with page 1 only. A later page says so, so the
+        // model does not go back to page 1 for them.
+        let wire_note = match (wires.len(), page) {
+            (0, _) => "no wire links".to_string(),
+            (n, 1) => format!("{n} wire links"),
+            (n, _) => format!("its {n} wire links are listed on page 1"),
+        };
+        let mut out = format!("# {title} (id {id}; page {page} of {}{pages}; {wire_note})\n\n{body}", if whole { "" } else { "at least " });
+        if !wires.is_empty() && page == 1 {
+            out.push_str(&format!("\n\nWIRE LINKS OF THIS DOCUMENT\n{}", wires.iter().take(12).cloned().collect::<Vec<_>>().join("\n")));
+            if wires.len() > 12 {
+                out.push_str(&format!("\n(and {} more)", wires.len() - 12));
+            }
+        }
+        if page < pages {
+            out.push_str(&format!(
+                "\n\n(This is page {page} of {}{pages}. To read on: doc_read with document \"{name}\" and page {}.)",
+                if whole { "" } else { "at least " },
+                page + 1
+            ));
+        } else if whole {
+            out.push_str("\n\n(End of document.)");
+        } else {
+            out.push_str("\n\n(This is not the end: the document is longer than doc_read can page through. Use search to find what comes after.)");
+        }
+        if let Some(next) = wire_next {
+            out.push_str(&format!("\n\n(Next: {next})"));
         }
         Ok(out)
     }
@@ -1405,7 +1770,7 @@ impl Run<'_> {
         self.forget_titles();
         with_session(&self.session, |session| session.seen.insert(wanted, id.clone()));
         Ok(format!(
-            "{verb} \"{title}\". Next: wire_link it to the pages it is about.{}",
+            "{verb} \"{title}\".{} Next: wire_link it to the pages it is about.",
             if verb == "Replaced" { " The whole text was replaced." } else { "" }
         ))
     }
@@ -1510,6 +1875,18 @@ impl Run<'_> {
 
     async fn graph_list(&self) -> Told<String> {
         let listed = self.real("list_graphs", json!({})).await?;
+        if self.compact() {
+            let graphs: Vec<Value> = listed["graphs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|graph| {
+                    let id = graph["graph_id"].as_str().unwrap_or_default();
+                    json!({ "graph": graph["title"].as_str().unwrap_or(id), "graphId": id, "current": id == self.graph })
+                })
+                .collect();
+            return Ok(json_answer(json!({ "graphs": graphs })));
+        }
         let lines: Vec<String> = listed["graphs"]
             .as_array()
             .into_iter()
@@ -1602,6 +1979,14 @@ mod tests {
                 assert!(!text.contains(name.as_str()), "{kit:?} speaks of {name}, which it does not have");
             }
         }
+    }
+
+    #[test]
+    fn a_message_and_its_next_step_are_two_fields() {
+        let split = |text: &str| split_next(text);
+        assert_eq!(split("Created \"X\". Next: wire_link it."), ("Created \"X\".".to_string(), Some("wire_link it.".to_string())));
+        assert_eq!(split("Done.\n\n(Next: read it.)"), ("Done.".to_string(), Some("read it.".to_string())));
+        assert_eq!(split("Saved as note 4."), ("Saved as note 4.".to_string(), None));
     }
 
     #[test]

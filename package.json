@@ -1,6 +1,6 @@
 {
   "name": "garden",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Mycl — local-first native knowledge-graph desktop",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
@@ -12,6 +12,7 @@
   "scripts": {
     "dev": "pnpm tauri dev",
     "build": "pnpm tauri build",
+    "release:headless": "python3 tools/headless-release/package.py",
     "frontend:dev": "node scripts/shrubbery-frontend.mjs dev",
     "frontend:build": "node scripts/shrubbery-frontend.mjs build",
     "frontend:preview": "node scripts/shrubbery-frontend.mjs preview",

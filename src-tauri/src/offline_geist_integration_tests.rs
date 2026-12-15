@@ -446,15 +446,15 @@ async fn mcp_agent_boundary_rejects_typos_before_writes_and_keeps_machine_result
 }
 
 #[tokio::test]
-async fn memory_anchors_round_trip_without_changing_attention_or_workspace() {
+async fn memory_anchors_round_trip_without_changing_attention() {
     let _serial = crate::tauri_runtime::profile_env_serial().lock().unwrap_or_else(|p| p.into_inner());
     let profile = IsolatedProfile::new();
     let state = test_state(&profile);
-    let app = crate::loopback_mcp_routes::loopback_mcp_router()
-        .merge(crate::loopback_owner_routes::loopback_owner_router()).with_state(state.clone());
+    let app = crate::loopback_router::loopback_router(state.clone());
     call(&app, OWNER_TOKEN, "create_document", json!({"graphId":GRAPH,"documentId":"anchor-target","title":"Anchor target"})).await;
     let written = call(&app, OWNER_TOKEN, "write_document", json!({"graphId":GRAPH,"documentId":"anchor-target","content":"A lasting paragraph.","format":"markdown"})).await;
     let block = written["blockIds"][0].as_str().unwrap();
+    call(&app, OWNER_TOKEN, "write_document", json!({"graphId":GRAPH,"documentId":"ordinary-search","content":"Memory 0 in an ordinary page.","format":"markdown"})).await;
     call(&app, OWNER_TOKEN, "value", json!({"graphId":GRAPH,"documentId":"anchor-target","blockId":block,"importance":4,"valence":2})).await;
     let (dir, _) = read_graph_record(&state.app, GRAPH).unwrap();
     let path = dir.join("memory/memory-queue.json");
@@ -490,6 +490,79 @@ async fn memory_anchors_round_trip_without_changing_attention_or_workspace() {
     assert_eq!(linked["recallingMemories"]["memories"].as_array().unwrap().len(),5);
     assert_eq!(linked["recallingMemories"]["truncated"],true);
     assert_eq!(linked["recallingMemories"]["continuation"]["graphId"],GRAPH);
+    let (status, issued) = http(
+        &app,
+        Method::POST,
+        "/owner/connectors",
+        OWNER_TOKEN,
+        json!({"label":"memory-projection-scope-test","scopes":["mcp.tools.call","documents.read","documents.write.crdt","workspace.read","workspace.write.crdt","wires.read","wires.write","search.lexical.read","search.semantic.read"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let token = issued["token"].as_str().unwrap();
+    let denied = rpc(&app, token, "tools/call", json!({"name":"read_document","arguments":{"graphId":GRAPH,"documentId":"geist-memory-queue"}})).await;
+    assert!(denied["error"].to_string().contains("memory.read"), "{denied}");
+    let narrow_wires = call(&app, token, "get_wires", json!({"graphId":GRAPH,"documentId":"anchor-target"})).await;
+    assert_eq!(narrow_wires["wires"].as_array().unwrap().len(), 7);
+    assert!(narrow_wires["wires"].as_array().unwrap().iter().all(|wire| wire.get("sourceText").is_none()));
+    assert!(!narrow_wires.to_string().contains("Memory 0"));
+    let narrow_traversal = call(&app, token, "traverse_wires", json!({"graphId":GRAPH,"documentId":"anchor-target","direction":"both","maxDepth":2})).await;
+    assert!(!narrow_traversal.to_string().contains("Memory 0"), "{narrow_traversal}");
+    let narrow_document = call(&app, token, "read_document", json!({"graphId":GRAPH,"documentId":"anchor-target","format":"markdown"})).await;
+    assert!(narrow_document["wires"].as_array().unwrap().iter().all(|wire| wire.get("otherSnippet").is_none()));
+    assert!(!narrow_document.to_string().contains("Memory 0"));
+    for path in [
+        format!("/wires/{GRAPH}/document/anchor-target/incoming"),
+        format!("/wires/{GRAPH}/document/anchor-target/bundle"),
+        format!("/wires/{GRAPH}/document/geist-memory-queue/outgoing"),
+    ] {
+        let (status, wires) = http(&app, Method::GET, &path, token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {wires}");
+        assert!(wires.to_string().contains("recalls"), "{path}: {wires}");
+        assert!(!wires.to_string().contains("Memory 0"), "{path}: {wires}");
+    }
+    let (status, owner_wires) = http(&app, Method::GET, &format!("/wires/{GRAPH}/document/anchor-target/incoming"), OWNER_TOKEN, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{owner_wires}");
+    assert!(owner_wires.to_string().contains("Memory 0"), "{owner_wires}");
+    for path in ["/search/blocks", "/search/hybrid"] {
+        let (status, search) = http(&app, Method::POST, path, token, json!({"graphId":GRAPH,"query":"Memory 0","limit":1})).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {search}");
+        let results = search["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{path}: {search}");
+        assert_eq!(results[0]["doc_id"], "ordinary-search", "{path}: {search}");
+        assert_eq!(search["count"], 1, "{path}: {search}");
+        assert!(search["lexical_count"].as_u64().unwrap() <= 1, "{path}: {search}");
+    }
+    let (status, owner_search) = http(&app, Method::POST, "/search/blocks", OWNER_TOKEN, json!({"graphId":GRAPH,"query":"Memory 0","limit":100})).await;
+    assert_eq!(status, StatusCode::OK, "{owner_search}");
+    assert!(owner_search["results"].as_array().unwrap().iter().any(|hit| hit["doc_id"] == "geist-memory-queue"), "{owner_search}");
+    let (status, denied) = http(&app, Method::GET, &format!("/documents/{GRAPH}/workspace/blob"), token, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(denied.to_string().contains("memory.read"), "{denied}");
+    for path in [
+        format!("/api/graphs/{GRAPH}/documents/geist-memory-queue"),
+        format!("/documents/{GRAPH}/geist-memory-queue"),
+        format!("/documents/{GRAPH}/geist-memory-queue/blocks"),
+        format!("/documents/{GRAPH}/geist-memory-queue/blob"),
+        format!("/documents/{GRAPH}/geist-memory-queue/export"),
+    ] {
+        let (status, denied) = http(&app, Method::GET, &path, token, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {denied}");
+        assert!(denied.to_string().contains("memory.read"), "{path}: {denied}");
+    }
+    let owner_preview = call(&app, OWNER_TOKEN, "text_replace", json!({"graphId":GRAPH,"find":"Memory 0","apply":false,"extras":true})).await;
+    assert!(owner_preview["documents"].as_array().unwrap().iter().any(|document| document["documentId"] == "geist-memory-queue"));
+    let narrow_preview = call(&app, token, "text_replace", json!({"graphId":GRAPH,"find":"Memory 0","apply":false,"extras":true})).await;
+    assert!(narrow_preview["documents"].as_array().unwrap().iter().all(|document| document["documentId"] != "geist-memory-queue"));
+    assert!(narrow_preview["geist"]["memories"].as_array().unwrap().is_empty());
+    let owner_search = call(&app, OWNER_TOKEN, "search", json!({"graphId":GRAPH,"query":"Memory","in":"blocks","mode":"lexical","blockLimit":1})).await;
+    assert!(owner_search["blocks"].as_array().unwrap().iter().any(|hit| hit["documentId"] == "geist-memory-queue"));
+    assert!(owner_search["moreBlocks"].as_u64().unwrap() > 0, "{owner_search}");
+    let narrow_search = call(&app, token, "search", json!({"graphId":GRAPH,"query":"Memory","in":"blocks","mode":"lexical","blockLimit":1})).await;
+    assert!(narrow_search["blocks"].as_array().unwrap().iter().all(|hit| hit["documentId"] != "geist-memory-queue"));
+    assert_eq!(narrow_search["blocks"].as_array().unwrap().len(), 1, "{narrow_search}");
+    assert_eq!(narrow_search["blocks"][0]["documentId"], "ordinary-search", "{narrow_search}");
+    assert_eq!(narrow_search["moreBlocks"], 0, "{narrow_search}");
     let first = call(&app, OWNER_TOKEN, "recall", json!({"graphId":GRAPH,"documentId":"anchor-target","limit":4})).await;
     assert_eq!(first["page"]["nextOffset"],4);
     let second = call(&app, OWNER_TOKEN, "recall", json!({"graphId":GRAPH,"documentId":"anchor-target","limit":4,"offset":4})).await;
@@ -497,9 +570,19 @@ async fn memory_anchors_round_trip_without_changing_attention_or_workspace() {
     assert_eq!(second["page"]["complete"],true);
     assert_eq!(fs::read(&path).unwrap(),persisted,"reads must not refresh or rewrite memory");
     let after_workspace = call(&app, OWNER_TOKEN, "get_workspace", json!({"graphId":GRAPH})).await;
-    for key in ["counts","wires","documents","folders","artifacts"] {
+    for key in ["folders","artifacts"] {
         assert_eq!(before_workspace[key],after_workspace[key],"anchors must not change workspace {key}");
     }
+    for key in ["documents", "eligible"] {
+        assert_eq!(after_workspace["counts"][key].as_u64(), before_workspace["counts"][key].as_u64().map(|count| count + 1));
+    }
+    assert_eq!(after_workspace["counts"]["wires"].as_u64(), before_workspace["counts"]["wires"].as_u64().map(|count| count + 7));
+    let queue = after_workspace["documents"].as_array().unwrap().iter().find(|document| document["id"] == "geist-memory-queue").unwrap();
+    assert_eq!(queue["readOnly"], true);
+    assert_eq!(queue["derived"], true);
+    let recalls = linked["wires"].as_array().unwrap().iter().filter(|wire| wire["predicate"] == "recalls").collect::<Vec<_>>();
+    assert_eq!(recalls.len(), 7);
+    assert!(recalls.iter().all(|wire| wire["direction"] == "incoming" && wire["otherDocumentId"] == "geist-memory-queue"));
     assert_eq!(fs::read(&values_path).unwrap(),values_before,"anchors/read context must not change valuations");
     call(&app, OWNER_TOKEN, "delete", json!({"graphId":GRAPH,"type":"documents","documentId":"anchor-target","hard":true})).await;
     let history = call(&app, OWNER_TOKEN, "recall", json!({"graphId":GRAPH,"number":1})).await;

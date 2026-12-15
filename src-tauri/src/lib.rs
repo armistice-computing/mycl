@@ -72,6 +72,8 @@ mod document_digest_service;
 mod document_access;
 #[cfg(all(test, feature = "headless", not(feature = "desktop")))]
 mod derived_editable_tests;
+#[cfg(all(test, feature = "headless", not(feature = "desktop")))]
+mod tag_pages_tests;
 mod document_export_http;
 mod document_export_rendering;
 mod document_history_file_store;
@@ -111,7 +113,10 @@ mod document_types;
 mod document_ydoc_projection;
 mod emporium;
 mod emporium_mcp_surface;
+mod geist_collection_window;
 mod geist_memory_archive;
+mod geist_memory_access;
+mod geist_memory_queue;
 mod geist_memory_rdf;
 mod geist_memory_recall_service;
 mod geist_memory_service;
@@ -125,6 +130,7 @@ mod geist_derived_restore;
 #[cfg(all(test, feature = "headless", not(feature = "desktop")))]
 mod geist_derived_view_tests;
 mod geist_important_blocks;
+mod geist_song_archive_window;
 mod geist_song_blocks;
 mod geist_song_lines;
 mod geist_song_projection;
@@ -252,6 +258,8 @@ mod loopback_rdf_routes;
 mod loopback_restore_routes;
 mod loopback_router;
 mod loopback_salience_routes;
+mod loopback_tag_routes;
+mod tag_index_service;
 mod loopback_activity_routes;
 mod human_activity_store;
 mod loopback_scope_catalog;

@@ -225,7 +225,20 @@ pub(crate) async fn run_mcp_tool(
             return Err(refusal);
         }
     }
-    let arguments = &prepared.arguments;
+    let arguments = match crate::geist_memory_access::prepare_tool_arguments(
+        &state.app,
+        name,
+        &prepared.arguments,
+        token_scopes,
+    ) {
+        Ok(arguments) => arguments,
+        Err(scope) => {
+            return Err(scope_refusal(token_scopes, scope).expect(
+                "memory argument protection only runs for callers without memory.read",
+            ))
+        }
+    };
+    let arguments = &arguments;
     let ctx = McpCallCtx {
         app: state.app.clone(),
         jobs: &state.jobs,
@@ -250,6 +263,17 @@ pub(crate) async fn run_mcp_tool(
     match result {
         Ok(mut value) => {
             crate::key_graph_limit::shape_result(name, &mut value, key_graph_ids, home_graph_id);
+            if let Err(scope) = crate::geist_memory_access::protect_tool_response(
+                &state.app,
+                name,
+                &arguments,
+                token_scopes,
+                &mut value,
+            ) {
+                return Err(scope_refusal(token_scopes, scope).expect(
+                    "memory response protection only runs for callers without memory.read",
+                ));
+            }
             crate::mcp_inline_valuations::apply(state.app.clone(), name, &prepared, &mut value)
                 .await;
             Ok(value)

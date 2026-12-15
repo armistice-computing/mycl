@@ -948,6 +948,7 @@ mod remote_integration_tests {
                 graph_id: graph_id.to_string(),
                 query: "fox".to_string(),
                 limit: Some(5),
+                excluded_document_id: None,
             },
         )
         .expect(

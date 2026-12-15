@@ -88,7 +88,12 @@ pub(crate) fn delete_document_for_operation(
     let _durability_guard = crate::cell_durability::write_guard();
     let graph_dir = existing_graph_dir(&app, &graph_id)?;
     validate_local_id(&document_id, "document_id")?;
-    crate::document_history_service::with_document_history_lock(&graph_dir, &document_id, || {
+    // Every document delete comes through here, so the todo and Done pages
+    // are kept here, whichever door asked (tag rework, review 2).
+    if crate::crdt_engine::tag_chips::is_fixed_tag_page(&document_id) {
+        return Err(crate::crdt_engine::tag_chips::FIXED_TAG_PAGE_KEPT.to_string());
+    }
+    let deleted = crate::document_history_service::with_document_history_lock(&graph_dir, &document_id, || {
         delete_document_locked(
             &app,
             &graph_dir,
@@ -96,7 +101,10 @@ pub(crate) fn delete_document_for_operation(
             &document_id,
             DeleteBoundary::Establish(deletion_operation_id),
         )
-    })
+    })?;
+    // Its todos and tagged blocks leave Home and the tag pages.
+    crate::tag_index_service::note_deleted_document(&app, &graph_id, &document_id);
+    Ok(deleted)
 }
 
 enum DeleteBoundary<'a> {
