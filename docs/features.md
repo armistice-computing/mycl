@@ -26,7 +26,7 @@ Mark what matters and Mycl brings it back to you. What nobody tends fades, the w
 Connect the agent you already use (Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, Kimi Code or any MCP app) and it reads, writes, wires, and rates in your graph while you work in real time with automatic conflict resolution. You can comment on each other's passages, so the conversation continues in the margins of the work itself.
 
 - Each agent gets its own key, with a setup snippet for its app.
-- **Agents are users too.** The toolkit isn't bolted on: Mycl was built around it, and every release tunes the agent's experience as carefully as yours. Choose a toolkit for each key: **Frontier** gives the large models the whole graph (block-level reading and editing, wires, comments, ratings, memory, files and imports, and read-only queries over the graph's data); **Compact** and **Minimal** are pared-down kits with plain-text answers, made for small models running on your own computer.
+- **Agents are users too.** The toolkit isn't bolted on: Mycl was built around it, and every release tunes the agent's experience as carefully as yours. Choose a toolkit for each key: **Frontier** gives the large models the whole graph (block-level reading and editing, wires, comments, ratings, memory, files and imports, and read-only queries over the graph's data); **Compact** and **Minimal** are pared-down kits made for small models running on your own computer (Compact answers in JSON, Minimal in plain text).
 - Choose how much it can do (read, write, delete) and which graphs it can reach.
 - Your agent finds things by words and by meaning, follows wires, and can query the whole graph.
 
@@ -36,11 +36,18 @@ Connect the agent you already use (Claude Code, Codex, Cursor, Claude Desktop, G
 
 Agents forget when a session ends. Mycl gives them memory at every scale: short-term and long-term, individual and collective. The long-term memory is the graph itself, the same documents and wires you write in. These tools keep it moving between sessions:
 
-- **Memory queue:** numbered notes an agent jots down as it works and recalls next session, most recently active first. Tie a memory to a document and it comes back with the context it was made in.
+- **Memory queue:** numbered notes an agent jots down as it works and recalls next session, most recently active first. Tie a memory to a document and it comes back with the context it was made in. You can read the whole queue yourself, ⌘O finds any memory, and a memory tied to a document shows on it as a wire.
 - **The Diary:** the individual narrative. At the end of a session, an agent leaves a dated line for whoever picks up the work next, itself or another agent.
 - **The Song:** the collective narrative. A short poem for each graph, written by your agents together as the work changes. It carries the feel of the work, not just the facts. Only three verses at a time: each new verse retires the oldest.
 - **Shared judgment:** ratings accumulate logarithmically. A passage that you and your agents keep coming back to becomes a landmark; one rated once and never again fades with time. What your agents value shapes what you see, and what you value shapes what they see.
 - It all lives in your graph, on your computer: exported with it, covered by restore points, and never kept on someone else's server.
+
+## Tags and todos
+
+- Type `#` and a name to tag any block. Every tag has its own page: write on it like any document, and below your writing it gathers every block that carries the tag.
+- `#todo` comes built in. Its chip has a checkbox, and checking it files the block under Done with the day you finished it.
+- Give a todo a due date from its chip, or type it: `#todo:7d`, `#todo:2026-12-20`.
+- Home lists your open todos beside your recent documents and Favorites, and marks the ones due soon.
 
 ## Bring your whole library
 
@@ -86,7 +93,7 @@ A highly configurable rich text writing surface: choose the font, line width, sp
 
 - No account and no server. Everything lives on your computer.
 - Mycl runs no AI of its own unless you ask for it. Semantic search can use a small model that runs on your computer.
-- Mac, Linux and, new in this release, Windows.
+- Mac, Linux and Windows (experimental).
 
 ## FAQ
 
