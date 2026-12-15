@@ -8,7 +8,7 @@ Your notes are documents made of blocks. Typed links called wires say how one pa
 
 Storage is fully local and you can export everything. There is no account and no server.
 
-All AI features are disabled and kept unobtrusive until you want them. Mycl runs no AI of its own except for an optional embedder for semantic search. Everything else comes from the agents you connect.
+All AI features are disabled and kept unobtrusive until you want them. Even then, Mycl won't finish your sentences or pop up suggestions. An agent here is a separate thinking partner, with its own memory and its own name on what it writes, working beside you rather than inside your cursor. Mycl runs no AI of its own except for an optional embedder for semantic search. Everything else comes from the agents you connect.
 
 Mycl is released for free.
 
